@@ -35,6 +35,7 @@ All config in `.env` (loaded via python-dotenv). See `.env.example` for all opti
 
 - Importing the daemon module writes its log and status files to `$TMPDIR`; point `TMPDIR` at a temp dir first or a test pops the live overlay.
 - `venv/bin/python test_sfs_handle.py` — streaming handler logic with fake results.
+- `venv/bin/python test_paste_output.py` — what gets pasted (dictation separator, replacements.json).
 - `bash test_update.sh` — updater against throwaway git repos; `venv/bin/python test_auto_update.py` — daemon restart-when-idle on SIGHUP.
 - `venv/bin/python test_sfs_live.py` — real SFSpeechRecognizer fed from `say` audio (no mic/paste); needs Speech Recognition granted to the terminal.
 - Kill daemon: `pkill -f transcribe-daemon` (the next hotkey press cold-starts it)

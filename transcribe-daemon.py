@@ -97,6 +97,8 @@ VOCABULARY_HINTS = load_vocabulary()
 PASTE_METHOD = os.getenv("PASTE_METHOD", "auto")
 ENABLE_NOTIFICATIONS = os.getenv("ENABLE_NOTIFICATIONS", "true").lower() == "true"
 RESTORE_CLIPBOARD = os.getenv("RESTORE_CLIPBOARD", "false").lower() == "true"
+# Trailing space so a second dictation into the same field doesn't run on ("freezeEveryone").
+APPEND_SPACE = os.getenv("APPEND_SPACE", "true").lower() == "true"
 ENABLE_OVERLAY = os.getenv("ENABLE_OVERLAY", "true").lower() == "true"
 AUTO_UPDATE = os.getenv("AUTO_UPDATE", "true").lower() == "true"
 AUTO_UPDATE_INTERVAL = _env_number("AUTO_UPDATE_INTERVAL", 86400, int)
@@ -1464,16 +1466,18 @@ class TranscriptionPipeline:
         # Save clipboard before we overwrite it (only when auto-pasting with restore enabled)
         saved_clipboard = save_clipboard() if (AUTO_PASTE and RESTORE_CLIPBOARD) else None
 
+        output_text = final_text + " " if APPEND_SPACE else final_text
+
         # Copy to clipboard
         logger.info("Copying to clipboard...")
-        _copy_to_clipboard(final_text)
+        _copy_to_clipboard(output_text)
         logger.info("Copied to clipboard")
 
         # Auto-paste if enabled
         if AUTO_PASTE:
             # Capture shift state before paste (paste itself clears physical modifiers on some platforms)
             submit_after_paste = is_shift_held()
-            success, method_used = paste_text(final_text)
+            success, method_used = paste_text(output_text)
 
             if not success:
                 send_notification("Paste failed (text copied to clipboard)")
