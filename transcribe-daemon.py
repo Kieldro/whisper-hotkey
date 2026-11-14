@@ -107,10 +107,15 @@ if IS_MACOS:
     _chime = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sounds", "loading-chime.wav")
     SOUND_LOADING = os.getenv("SOUND_LOADING", _chime)
     SOUND_PASTE = os.getenv("SOUND_PASTE", "/System/Library/Sounds/Glass.aiff")
+    SOUND_ERROR = os.getenv("SOUND_ERROR", "/System/Library/Sounds/Basso.aiff")
 else:
     SOUND_START = os.getenv("SOUND_START", "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga")
     SOUND_LOADING = os.getenv("SOUND_LOADING", "/usr/share/sounds/ubuntu/ringtones/Wind chime.ogg")
     SOUND_PASTE = os.getenv("SOUND_PASTE", "/usr/share/sounds/ubuntu/notifications/Positive.ogg")
+    SOUND_ERROR = os.getenv("SOUND_ERROR", "/usr/share/sounds/freedesktop/stereo/dialog-error.oga")
+
+# Recordings whose transcription failed are kept here instead of deleted.
+FAILED_AUDIO_DIR = os.path.expanduser(os.getenv("FAILED_AUDIO_DIR", "~/.local/share/whisper-hotkey/failed"))
 
 # Shared notification ID for replacing notifications
 NOTIFICATION_ID = 999999
@@ -205,6 +210,35 @@ def send_notification(message: str) -> None:
         subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except FileNotFoundError:
         pass  # notify tool not installed
+
+
+def alert_failure(message: str, audio_path: str = None) -> None:
+    """Loud failure: error sound, a notification that stays up, and the
+    recording copied to FAILED_AUDIO_DIR so the dictation isn't lost.
+    A plain send_notification() vanished after 1.5 s, so failed dictations
+    looked like the hotkey silently dropping them."""
+    saved = None
+    if audio_path and os.path.exists(audio_path):
+        try:
+            import shutil
+            os.makedirs(FAILED_AUDIO_DIR, exist_ok=True)
+            saved = os.path.join(FAILED_AUDIO_DIR, time.strftime("%Y%m%d-%H%M%S") + os.path.splitext(audio_path)[1])
+            shutil.copy2(audio_path, saved)
+            logger.error(f"Failed recording saved to {saved}")
+        except OSError as e:
+            logger.error(f"Could not save failed recording: {e}")
+    play_sound(SOUND_ERROR)
+    body = message + (f"\nRecording saved: {saved}" if saved else "")
+    if IS_MACOS:
+        cmd = ['osascript', '-e', 'on run argv',
+               '-e', 'display notification (item 1 of argv) with title "Transcription FAILED"',
+               '-e', 'end run', body]
+    else:
+        cmd = ['notify-send', '-u', 'critical', '-r', str(NOTIFICATION_ID), 'Transcription FAILED', body]
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        pass
 
 
 def _preview(text: str, limit: int = 50) -> str:
@@ -2151,7 +2185,18 @@ class TranscriptionPipeline:
 
         try:
             if self.engine == "parakeet":
-                raw_text = self.model.recognize(audio_path)
+                try:
+                    raw_text = self.model.recognize(audio_path)
+                except Exception as e:
+                    # Long clips need ~1 GB more VRAM (attention grows with length);
+                    # with Chrome holding ~2 GB of the 6 GB card that can run out.
+                    if not (self.cuda and "Failed to allocate memory" in str(e)):
+                        raise
+                    logger.warning(f"GPU out of memory, retrying on CPU: {e}")
+                    send_notification("GPU out of memory, transcribing on CPU...")
+                    started = time.monotonic()
+                    raw_text = self.cpu_model().recognize(audio_path)
+                    logger.info(f"CPU fallback transcription took {time.monotonic() - started:.2f}s")
                 self.gpu_used = time.monotonic()
                 logger.info(f"Transcription complete ({len(raw_text)} chars)")
             else:
@@ -2171,11 +2216,25 @@ class TranscriptionPipeline:
             return ""
         except Exception as e:
             logger.error(f"Transcription error: {e}", exc_info=True)
-            send_notification(f"Transcription error: {str(e)[:50]}")
+            alert_failure(f"Transcription error: {str(e)[:120]}", audio_path)
             update_status("error", error=str(e)[:100])
             return ""
 
         return self.post_transcribe(raw_text)
+
+    def cpu_model(self):
+        """Parakeet on the CPU, loaded on first use: the fallback when the GPU
+        runs out of memory. Same weights as the CUDA model."""
+        if getattr(self, "_cpu_model", None) is None:
+            import onnx_asr
+            logger.info("Loading Parakeet on CPU for GPU-OOM fallback...")
+            q8_dir = _parakeet_q8_dir() if PARAKEET_WEIGHTS == "q8" else None
+            if q8_dir is not None:
+                self._cpu_model = onnx_asr.load_model(PARAKEET_MODEL, q8_dir, quantization="q8",
+                                                      providers=["CPUExecutionProvider"])
+            else:
+                self._cpu_model = onnx_asr.load_model(PARAKEET_MODEL, providers=["CPUExecutionProvider"])
+        return self._cpu_model
 
     def post_transcribe(self, raw_text: str) -> str:
         """Everything that happens after we have transcribed text:
