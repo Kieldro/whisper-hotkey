@@ -139,6 +139,7 @@ Copy `.env.example` to `.env` and edit as needed:
 | `DEVICE` | `cpu` | `cpu` or `cuda` (NVIDIA; whisper only) |
 | `COMPUTE_TYPE` | `int8` | `int8` (CPU), `float16` (GPU) |
 | `AUTO_PASTE` | `true` | Paste transcription into active window |
+| `APPEND_SPACE` | `true` | End each paste with a space so back-to-back dictations into one field don't run together |
 | `ENABLE_POLISHING` | `false` | GPT grammar/formatting cleanup |
 | `OPENAI_API_KEY` | — | Required only if polishing is enabled |
 | `IDLE_TIMEOUT` | `600` | Seconds idle before the daemon exits and unloads the model (0 = never) |
@@ -148,6 +149,8 @@ Copy `.env.example` to `.env` and edit as needed:
 | `STOP_TAIL_QUIET` | `0.2` | Linux: seconds of non-speech that end the tail when the press lands mid-word |
 | `VOCABULARY_HINTS` | `Claude,Anthropic` | Comma-separated words to bias recognition toward (apple-streaming and whisper; Parakeet has no hint support, use `replacements.json`) |
 | `VOCABULARY_FILE` | `vocabulary.txt` | Extra hints, one per line (`#` comments), merged with `VOCABULARY_HINTS`. Git-ignored |
+| `AUTO_UPDATE` | `true` | Fast-forward the checkout to its upstream branch while the daemon runs, then restart on the new version once idle. Skipped if the checkout has local changes or unpushed commits; an update that fails to import is rolled back. Run by hand: `scripts/update.sh` |
+| `AUTO_UPDATE_INTERVAL` | `86400` | Seconds between update checks (daily; minimum 60) |
 
 ## Architecture
 

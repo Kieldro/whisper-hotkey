@@ -99,7 +99,11 @@ PASTE_METHOD = os.getenv("PASTE_METHOD", "auto")
 SUBMIT_DELAY = float(os.getenv("SUBMIT_DELAY")) if os.getenv("SUBMIT_DELAY") else None  # seconds between paste and shift-to-submit Enter
 ENABLE_NOTIFICATIONS = os.getenv("ENABLE_NOTIFICATIONS", "true").lower() == "true"
 RESTORE_CLIPBOARD = os.getenv("RESTORE_CLIPBOARD", "false").lower() == "true"
+# Trailing space so a second dictation into the same field doesn't run on ("freezeEveryone").
+APPEND_SPACE = os.getenv("APPEND_SPACE", "true").lower() == "true"
 ENABLE_OVERLAY = os.getenv("ENABLE_OVERLAY", "true").lower() == "true"
+AUTO_UPDATE = os.getenv("AUTO_UPDATE", "true").lower() == "true"
+AUTO_UPDATE_INTERVAL = _env_number("AUTO_UPDATE_INTERVAL", 86400, int)
 
 # Sound file paths (optional - will skip if not found)
 if IS_MACOS:
@@ -2282,9 +2286,11 @@ class TranscriptionPipeline:
         # Save clipboard before we overwrite it (only when auto-pasting with restore enabled)
         saved_clipboard = save_clipboard() if (AUTO_PASTE and RESTORE_CLIPBOARD) else None
 
+        output_text = final_text + " " if APPEND_SPACE else final_text
+
         # Copy to clipboard
         logger.info("Copying to clipboard...")
-        if _copy_to_clipboard(final_text):
+        if _copy_to_clipboard(output_text):
             logger.info("Copied to clipboard")
         else:
             logger.warning("Clipboard copy failed — text may not be available to paste")
@@ -2294,7 +2300,7 @@ class TranscriptionPipeline:
             # Shift seen since the stop hotkey, or held now (paste itself clears physical
             # modifiers on some platforms, so read it before pasting)
             submit_after_paste = finish_shift_watch() or is_shift_held()
-            success, method_used = paste_text(final_text)
+            success, method_used = paste_text(output_text)
 
             if not success:
                 send_notification("Paste failed (text copied to clipboard)")
@@ -2547,6 +2553,17 @@ def read_daemon_pid(lock_file: str) -> Optional[int]:
         return None
 
 
+def spawn_updater() -> None:
+    """Run scripts/update.sh in the background; it SIGHUPs us if it pulled an update."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts", "update.sh")
+    try:
+        with open(LOG_FILE, "a") as log:
+            subprocess.Popen(["bash", script, str(os.getpid())], stdin=subprocess.DEVNULL,
+                             stdout=log, stderr=log, start_new_session=True)
+    except OSError as e:
+        logger.warning(f"Auto-update check failed to start: {e}")
+
+
 def main():
     """Run daemon in toggle mode (for hotkey integration)."""
     logger.info("=== Daemon started ===")
@@ -2582,6 +2599,7 @@ def main():
     shutdown_event = threading.Event()
     signal.signal(signal.SIGUSR2, lambda *_: None)
     signal.signal(signal.SIGUSR1, lambda *_: None)
+    signal.signal(signal.SIGHUP, lambda *_: None)  # update.sh pulled new code
     signal.signal(signal.SIGTERM, lambda *_: shutdown_event.set())
     signal.signal(signal.SIGINT, lambda *_: shutdown_event.set())
 
@@ -2703,6 +2721,8 @@ def main():
         daemon.pipeline.warm_up()  # runs while the user is talking
 
         logger.info("Daemon loop started, model loaded and ready")
+        next_update_check = 0.0
+        update_pending = False
 
         while not shutdown_event.is_set():
             waker.drain()
@@ -2714,6 +2734,19 @@ def main():
                 elif sig == signal.SIGUSR1:
                     logger.info("Received stop recording signal")
                     daemon.stop_and_process()
+                elif sig == signal.SIGHUP:
+                    update_pending = True
+
+            if AUTO_UPDATE and time.monotonic() >= next_update_check:
+                next_update_check = time.monotonic() + max(AUTO_UPDATE_INTERVAL, 60)
+                spawn_updater()
+
+            # Exit rather than re-exec: the next press cold-starts the new code
+            # through skhd, which holds the Mic/Speech/Accessibility grants.
+            if update_pending and not daemon.recorder.is_recording:
+                logger.info("Update installed; exiting so the next press runs it")
+                send_notification("Updated. The next press starts the new version")
+                break
 
             if daemon.recorder.is_recording:
                 daemon.pipeline.wake_gpu()
