@@ -423,38 +423,135 @@ logger.info(f"Using clipboard/typing mode: {SESSION_TYPE}")
 # Feature 1: Silero VAD trimming
 # ---------------------------------------------------------------------------
 
+class SileroVad:
+    """Silero VAD on onnxruntime CPU: one 512-sample window per call, each
+    prefixed by the previous window's last 64 samples (OnnxWrapper's scheme)."""
+
+    WINDOW = 512
+    CONTEXT = 64
+
+    def __init__(self):
+        import importlib.util
+        import numpy as np
+        import onnxruntime as rt
+        # find_spec() locates the package without running its __init__ (which imports torch).
+        spec = importlib.util.find_spec("silero_vad")
+        if spec is None or not spec.submodule_search_locations:
+            raise ImportError("silero-vad package (bundled ONNX model) not installed")
+        path = os.path.join(list(spec.submodule_search_locations)[0], "data", "silero_vad_16k_op15.onnx")
+        opts = rt.SessionOptions()
+        opts.inter_op_num_threads = 1
+        opts.intra_op_num_threads = 1
+        opts.log_severity_level = 3
+        self.session = rt.InferenceSession(path, providers=["CPUExecutionProvider"], sess_options=opts)
+        self._sr = np.array(SAMPLE_RATE, dtype=np.int64)
+        self.reset()
+
+    def reset(self) -> None:
+        import numpy as np
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._context = np.zeros(self.CONTEXT, dtype=np.float32)
+
+    def feed(self, audio, pad_last: bool = False):
+        """Speech probability per window of float32 audio, continuing the
+        stream. A partial last window is zero-padded if pad_last, else
+        left for the caller to resend with the next audio."""
+        import numpy as np
+        W, C = self.WINDOW, self.CONTEXT
+        n_win = -(-len(audio) // W) if pad_last else len(audio) // W
+        buf = np.zeros(C + n_win * W, dtype=np.float32)
+        buf[:C] = self._context
+        m = min(len(audio), n_win * W)
+        buf[C:C + m] = audio[:m]
+        probs = np.empty(n_win, dtype=np.float32)
+        for i in range(n_win):
+            out, self._state = self.session.run(
+                None, {"input": buf[None, i * W:i * W + C + W], "state": self._state, "sr": self._sr})
+            probs[i] = out[0, 0]
+        if n_win:
+            self._context = buf[-C:].copy()
+        return probs
+
+    def probs(self, audio):
+        """Whole clip from a fresh state, last window zero-padded."""
+        self.reset()
+        return self.feed(audio, pad_last=True)
+
+
+def speech_timestamps(probs, n_samples: int, threshold: float = 0.5) -> list:
+    """silero_vad.get_speech_timestamps() segment logic at its defaults
+    (min speech 250 ms, min silence 100 ms, pad 30 ms, no max length),
+    on per-window probs. Returns [{'start', 'end'}] in samples."""
+    import numpy as np
+    W = SileroVad.WINDOW
+    min_speech, min_silence, pad = SAMPLE_RATE * 0.25, SAMPLE_RATE * 0.1, SAMPLE_RATE * 0.03
+    neg_threshold = max(threshold - 0.15, 0.01)
+    triggered, speeches, current, temp_end = False, [], {}, 0
+    # .tolist() gives Python floats like the package's .item(); comparing
+    # np.float32 would round neg_threshold to float32 (0.35 -> 0.34999999).
+    for i, p in enumerate(np.asarray(probs, dtype=np.float32).tolist()):
+        cur = W * i
+        if p >= threshold and temp_end:
+            temp_end = 0
+        if p >= threshold and not triggered:
+            triggered = True
+            current["start"] = cur
+            continue
+        if p < neg_threshold and triggered:
+            if not temp_end:
+                temp_end = cur
+            if cur - temp_end < min_silence:
+                continue
+            current["end"] = temp_end
+            if current["end"] - current["start"] > min_speech:
+                speeches.append(current)
+            current, temp_end, triggered = {}, 0, False
+    if current and n_samples - current["start"] > min_speech:
+        current["end"] = n_samples
+        speeches.append(current)
+    for i, s in enumerate(speeches):
+        if i == 0:
+            s["start"] = int(max(0, s["start"] - pad))
+        if i != len(speeches) - 1:
+            gap = speeches[i + 1]["start"] - s["end"]
+            if gap < 2 * pad:
+                s["end"] += int(gap // 2)
+                speeches[i + 1]["start"] = int(max(0, speeches[i + 1]["start"] - gap // 2))
+            else:
+                s["end"] = int(min(n_samples, s["end"] + pad))
+                speeches[i + 1]["start"] = int(max(0, speeches[i + 1]["start"] - pad))
+        else:
+            s["end"] = int(min(n_samples, s["end"] + pad))
+    return speeches
+
+
 _vad_model = None
 
 
 def _get_vad_model():
-    """Lazy-load Silero VAD model once, reuse on subsequent calls.
-
-    From the pinned silero-vad package, which bundles the weights; torch.hub
-    fetched and executed the repo's GitHub master instead."""
+    """Lazy-load Silero VAD once (~30 ms); call at daemon start to keep it
+    off the first dictation."""
     global _vad_model
     if _vad_model is None:
-        from silero_vad import load_silero_vad
-        _vad_model = load_silero_vad()
-        logger.info("Silero VAD model loaded")
+        _vad_model = SileroVad()
+        logger.info("Silero VAD model loaded (onnxruntime CPU)")
     return _vad_model
 
 
-def vad_trim_audio(audio_path: str) -> Optional[str]:
-    """Trim leading/trailing silence using Silero VAD. Returns None if no speech."""
+def vad_trim_audio(audio_path: str, stream=None) -> Optional[str]:
+    """Trim leading/trailing silence using Silero VAD. Returns None if no speech.
+    With the recording's VadStream, only the windows it hasn't seen are run."""
     if not ENABLE_VAD:
         return audio_path
 
     try:
-        import torch
         import numpy as np
-        from silero_vad import get_speech_timestamps
-    except ImportError:
-        logger.warning("silero-vad/torch not installed, skipping VAD")
+        model = _get_vad_model()
+    except ImportError as e:
+        logger.warning("Silero VAD unavailable (%s), skipping VAD", e)
         return audio_path
 
     try:
-        model = _get_vad_model()
-
         with wave.open(audio_path, "rb") as wf:
             n_channels = wf.getnchannels()
             sampwidth = wf.getsampwidth()
@@ -463,16 +560,13 @@ def vad_trim_audio(audio_path: str) -> Optional[str]:
             raw = wf.readframes(n_frames)
 
         samples = np.frombuffer(raw, dtype=np.int16)
-        audio_tensor = torch.from_numpy(samples.astype(np.float32) / 32768.0)
+        if stream is not None and stream.start == 0 and not stream.failed:
+            probs = stream.finish(samples)
+        else:
+            probs = model.probs(samples.astype(np.float32) / 32768.0)
+        speech_timestamps_ = speech_timestamps(probs, len(samples), threshold=VAD_THRESHOLD)
 
-        speech_timestamps = get_speech_timestamps(
-            audio_tensor,
-            model,
-            threshold=VAD_THRESHOLD,
-            sampling_rate=SAMPLE_RATE,
-        )
-
-        if not speech_timestamps:
+        if not speech_timestamps_:
             logger.info("VAD: no speech detected, skipping transcription")
             send_notification("No speech detected")
             update_status("idle")
@@ -480,8 +574,8 @@ def vad_trim_audio(audio_path: str) -> Optional[str]:
 
         # Trim with 0.3s padding to preserve trailing consonants/words
         pad = int(0.3 * SAMPLE_RATE)
-        start = max(0, speech_timestamps[0]["start"] - pad)
-        end = min(len(samples), speech_timestamps[-1]["end"] + pad)
+        start = max(0, speech_timestamps_[0]["start"] - pad)
+        end = min(len(samples), speech_timestamps_[-1]["end"] + pad)
 
         trimmed = samples[start:end].tobytes()
         with wave.open(audio_path, "wb") as wf:
@@ -503,6 +597,247 @@ def vad_trim_audio(audio_path: str) -> Optional[str]:
     except Exception as e:
         logger.error("VAD trimming failed, using original audio: %s", e)
         return audio_path
+
+
+# Adaptive stop tail: parecord appends 30 ms chunks that reach the file
+# ~40-90 ms after the sound and drops whatever is in flight at SIGINT, so the
+# tail is decided from what is already in the file: with no ongoing speech
+# in its newest STOP_TAIL_WINDOW, stop after STOP_TAIL_MIN; otherwise keep
+# reading until STOP_TAIL_QUIET of non-speech has landed, at most
+# TRAILING_SPEECH_DELAY. VadStream runs Silero during the recording too, so
+# only the last few windows are left for vad_trim_audio() after the stop.
+# The stop hotkey's own clicks (Space just before the stop signal, both
+# releases 50-150 ms later) land in the tail and each one restarted the quiet
+# wait, so after the press energy alone counts only while it continues the
+# speech (a word still being said is contiguous, a key click comes after a
+# gap) and only in the first STOP_TAIL_ENERGY_SPAN windows; the quiet wait
+# still covers STOP_TAIL_QUIET of audio past the last counted window.
+
+STOP_TAIL_MIN = _env_number("STOP_TAIL_MIN", 0.1, float)        # s after the press, at least
+STOP_TAIL_QUIET = _env_number("STOP_TAIL_QUIET", 0.2, float)    # s of non-speech that ends speech
+STOP_TAIL_WINDOW = 0.3   # s of newest audio checked for speech at the press
+STOP_TAIL_PREROLL = 0.5  # s fed to the VAD before that window to settle its state
+STOP_TAIL_ENERGY_DB = 15.0  # windows this far above the noise floor count as speech too
+STOP_TAIL_ENERGY_GAP = 1    # ...after the press, only within this many windows of counted speech
+STOP_TAIL_ENERGY_SPAN = 4   # ...and only in this many windows (128 ms) after the press
+
+
+def _wav_data_offset(head: bytes) -> Optional[int]:
+    """Offset of the 'data' payload in a WAV header (None if not written yet).
+    parecord leaves the data size at 0 until it exits, so callers use the
+    file size, not the header, for the amount of audio."""
+    import struct
+    if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+        return None
+    i = 12
+    while i + 8 <= len(head):
+        cid, size = head[i:i + 4], struct.unpack("<I", head[i + 4:i + 8])[0]
+        if cid == b"data":
+            return i + 8
+        i += 8 + size + (size & 1)
+    return None
+
+
+def read_growing_wav(path: str, start: int = 0):
+    """int16 mono samples [start:] of a WAV that may still be growing; a
+    trailing partial sample is left for the next read."""
+    import numpy as np
+    try:
+        with open(path, "rb") as f:
+            off = _wav_data_offset(f.read(4096))
+            if off is None:
+                return np.zeros(0, dtype=np.int16)
+            f.seek(off + 2 * start)
+            raw = f.read()
+    except OSError:
+        return np.zeros(0, dtype=np.int16)
+    return np.frombuffer(raw[:len(raw) // 2 * 2], dtype=np.int16)
+
+
+def _window_db(samples):
+    """dBFS energy of each 512-sample window (last one zero-padded)."""
+    import numpy as np
+    W = SileroVad.WINDOW
+    n = -(-len(samples) // W)
+    x = np.zeros(n * W, dtype=np.float32)
+    x[:len(samples)] = samples
+    x = x.reshape(n, W) / 32768.0
+    return 10 * np.log10(np.mean(x * x, axis=1) + 1e-12)
+
+
+def _noise_floor(samples) -> Optional[float]:
+    """10th-percentile window energy of the last 30 s, ignoring digital
+    silence (noise-gated mics, null sinks) and clamped to >= -70 dBFS so a
+    near-silent floor can't turn every breath into speech."""
+    import numpy as np
+    db = _window_db(samples[-30 * SAMPLE_RATE:])
+    db = db[db > -90]
+    return max(float(np.percentile(db, 10)), -70.0) if len(db) >= 10 else None
+
+
+class VadStream:
+    """Silero over a WAV that parecord is still writing, from window-aligned
+    sample `start`. update() feeds every whole window that has landed; with
+    background=True a thread does that every STREAM_POLL s while recording.
+    Same windows and state as one pass over the finished file."""
+
+    STREAM_POLL = 0.1
+
+    def __init__(self, path: str, start: int = 0, background: bool = False):
+        import numpy as np
+        self.path = path
+        self.vad = _get_vad_model()
+        self.vad.reset()
+        self.start = self.pos = start
+        self.probs = np.zeros(0, dtype=np.float32)
+        self.db = np.zeros(0, dtype=np.float32)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = None
+        self.failed = False
+        if background:
+            self._thread = threading.Thread(target=self._run, name="vad-stream", daemon=True)
+            self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.STREAM_POLL):
+            try:
+                self.update()
+            except Exception as e:      # never break a recording over VAD
+                logger.warning(f"VAD stream update failed: {e}")
+                self.failed = True      # vad_trim_audio redoes the whole file
+                return
+
+    def _feed(self, samples, pad_last: bool = False) -> None:
+        import numpy as np
+        W = self.vad.WINDOW
+        n = len(samples) if pad_last else len(samples) // W * W
+        if n:
+            chunk = samples[:n]
+            self.probs = np.concatenate([self.probs, self.vad.feed(chunk.astype(np.float32) / 32768.0, pad_last)])
+            self.db = np.concatenate([self.db, _window_db(chunk)])
+            self.pos += n
+
+    def update(self) -> None:
+        with self._lock:
+            self._feed(read_growing_wav(self.path, self.pos))
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=1)
+
+    def finish(self, samples):
+        """Probs of the whole finished recording (`samples`: all its int16
+        audio; needs start=0), feeding what hasn't been seen yet."""
+        self.stop()
+        with self._lock:
+            self._feed(samples[self.pos:], pad_last=True)
+            return self.probs
+
+    def _speech(self, first_window: int, press_window: int, floor: Optional[float]):
+        """(speech, silero, energy) masks of the windows from first_window on.
+        A window is speech if Silero >= VAD_THRESHOLD or its energy is >=
+        floor + STOP_TAIL_ENERGY_DB, except that after press_window (the
+        windows in the file at the press) energy alone counts only within
+        STOP_TAIL_ENERGY_GAP windows of the previous speech window and the
+        first STOP_TAIL_ENERGY_SPAN windows."""
+        import numpy as np
+        sil = self.probs >= VAD_THRESHOLD
+        en = (self.db >= floor + STOP_TAIL_ENERGY_DB if floor is not None
+              else np.zeros(len(sil), dtype=bool))
+        speech = sil | en
+        idx = np.nonzero(speech[:press_window])[0]
+        last = idx[-1] if len(idx) else -len(sil) - 2
+        for k in range(press_window, len(sil)):
+            if sil[k] or (en[k] and k - last <= STOP_TAIL_ENERGY_GAP + 1
+                          and k - press_window < STOP_TAIL_ENERGY_SPAN):
+                last = k
+            else:
+                speech[k] = False
+        return speech[first_window:], sil[first_window:], en[first_window:]
+
+    def speech_ongoing(self, first_window: int, press_window: int, floor: Optional[float]) -> bool:
+        """A speech window (see _speech) and less than STOP_TAIL_QUIET of
+        windows under the off-threshold since the last one."""
+        import numpy as np
+        off = max(VAD_THRESHOLD - 0.15, 0.01)
+        speech, _, _ = self._speech(first_window, press_window, floor)
+        idx = np.nonzero(speech)[0]
+        if not len(idx):
+            return False
+        after = self.probs[first_window + idx[-1] + 1:]
+        quiet = np.nonzero(after < off)[0]
+        ms_per_win = 1000 * self.vad.WINDOW / SAMPLE_RATE
+        if not len(quiet):              # hovering between the thresholds
+            return len(after) * ms_per_win < 1000 * STOP_TAIL_QUIET + 200
+        return (len(after) - quiet[0]) * ms_per_win < 1000 * STOP_TAIL_QUIET
+
+    def tail_summary(self, first_window: int, press_window: int, floor: Optional[float]) -> str:
+        """Windows flagged by Silero and by energy alone, at the press and
+        after it, and how many of them counted as speech, for the log."""
+        import numpy as np
+        speech, sil, en = self._speech(first_window, press_window, floor)
+        split = max(0, press_window - first_window)
+        energy_only = en & ~sil
+
+        def part(a, b):
+            return (f"silero {int(sil[a:b].sum())}/{int((sil & speech)[a:b].sum())}, "
+                    f"energy-only {int(energy_only[a:b].sum())}/{int((energy_only & speech)[a:b].sum())} of {b - a}")
+        def last(mask):
+            idx = np.nonzero(mask)[0]
+            if not len(idx):
+                return "none"
+            k = idx[-1]
+            ms = (k + 1 - split) * 1000 * self.vad.WINDOW / SAMPLE_RATE
+            return f"{ms:+.0f} ms by {'silero' if sil[k] else 'energy'}"
+        floor_s = "none" if floor is None else f"{floor:.0f} dBFS"
+        # The rule before key clicks were handled counted every flagged window.
+        return (f"windows flagged/counted at press: {part(0, split)}; after: {part(split, len(sil))}; "
+                f"last speech {last(speech)} (every flagged window: {last(sil | en)}); floor {floor_s}")
+
+
+def _tail_stream(path: str, samples, window_s: float, stream: Optional[VadStream]):
+    """(stream, first window to check) for the newest window_s of `samples`."""
+    W = SileroVad.WINDOW
+    if stream is None:
+        start = max(0, len(samples) - int((window_s + STOP_TAIL_PREROLL) * SAMPLE_RATE)) // W * W
+        stream = VadStream(path, start)
+    else:
+        stream.stop()                   # polled synchronously from here on
+    stream.update()
+    first = max(0, len(samples) - int(window_s * SAMPLE_RATE) - stream.start) // W
+    return stream, first
+
+
+def wait_for_speech_end(path: str, stream: Optional[VadStream] = None,
+                        max_tail: float = None, poll: float = 0.01) -> None:
+    """Block until the stop tail is done (see top comment). Falls back to
+    the fixed TRAILING_SPEECH_DELAY if VAD is off or fails."""
+    max_tail = TRAILING_SPEECH_DELAY if max_tail is None else max_tail
+    if not ENABLE_VAD:
+        time.sleep(max_tail)
+        return
+    t0 = time.monotonic()
+    try:
+        samples = read_growing_wav(path)
+        floor = _noise_floor(samples)
+        stream, first = _tail_stream(path, samples, STOP_TAIL_WINDOW, stream)
+        press = len(stream.probs)       # windows in the file at the press
+        ongoing = at_press = stream.speech_ongoing(first, press, floor)
+        while time.monotonic() - t0 < max_tail and (ongoing or time.monotonic() - t0 < STOP_TAIL_MIN):
+            time.sleep(poll)
+            if ongoing:
+                stream.update()
+                ongoing = stream.speech_ongoing(first, press, floor)
+        logger.info(f"Stop tail {1000 * (time.monotonic() - t0):.0f} ms "
+                    f"(speech at press: {at_press}, still speaking at stop: {ongoing}; "
+                    f"{stream.tail_summary(first, press, floor)})")
+    except Exception as e:
+        logger.warning(f"Adaptive stop tail failed ({e}); using fixed {max_tail}s")
+        remaining = max_tail - (time.monotonic() - t0)
+        if remaining > 0:
+            time.sleep(remaining)
 
 
 # ---------------------------------------------------------------------------
@@ -745,29 +1080,36 @@ def _copy_to_clipboard(text: str, primary: bool = False) -> bool:
             logger.warning("NSPasteboard write failed, falling back to pbcopy")
         except ImportError:
             pass
-        cmd = ["pbcopy"]
+        cmds = [["pbcopy"]]
     elif SESSION_TYPE == "wayland":
-        cmd = ["wl-copy", "--primary"] if primary else ["wl-copy"]
+        cmds = [["wl-copy", "--primary"] if primary else ["wl-copy"]]
+        # On GNOME, wl-copy has to take keyboard focus to set CLIPBOARD (no data-control
+        # protocol): the target window lost focus for ~300 ms before every paste. An XWayland
+        # owner needs no focus, and mutter hands both selections to Wayland apps.
+        if os.environ.get("DISPLAY") and shutil.which("xclip"):
+            cmds.insert(0, ["xclip", "-selection", "primary" if primary else "clipboard"])
     else:
-        cmd = ["xclip", "-selection", "clipboard"]
+        cmds = [["xclip", "-selection", "clipboard"]]
     # xclip/wl-copy fork and keep serving the selection, holding any inherited pipe open —
     # capture_output would block run() until the timeout. Send stderr to a temp file (a file
     # fd never blocks run()) so errors are still captured without hanging on success.
-    try:
-        with tempfile.TemporaryFile() as errf:
-            result = subprocess.run(cmd, input=text.encode(), timeout=2,
-                                    stdout=subprocess.DEVNULL, stderr=errf, check=False)
-            errf.seek(0)
-            stderr = errf.read().decode(errors="replace").strip()
-    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
-        logger.warning(f"Clipboard copy ({cmd[0]}) failed: {e}")
-        return False
-    if result.returncode != 0:
-        logger.warning(f"Clipboard copy ({cmd[0]}) failed (rc={result.returncode})"
-                       + (f": {stderr}" if stderr else ""))
-        _log_x_exhaustion_hint(stderr)
-        return False
-    return True
+    for cmd in cmds:
+        try:
+            with tempfile.TemporaryFile() as errf:
+                result = subprocess.run(cmd, input=text.encode(), timeout=2,
+                                        stdout=subprocess.DEVNULL, stderr=errf, check=False)
+                errf.seek(0)
+                stderr = errf.read().decode(errors="replace").strip()
+        except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+            logger.warning(f"Clipboard copy ({cmd[0]}) failed: {e}")
+            continue
+        if result.returncode != 0:
+            logger.warning(f"Clipboard copy ({cmd[0]}) failed (rc={result.returncode})"
+                           + (f": {stderr}" if stderr else ""))
+            _log_x_exhaustion_hint(stderr)
+            continue
+        return True
+    return False
 
 
 def _run_paste_cmd(cmd: list) -> bool:
@@ -783,33 +1125,67 @@ def _run_paste_cmd(cmd: list) -> bool:
 # Some event around the stop hotkey can take focus off the target window for a few hundred
 # ms (seen on GNOME Wayland, mostly on the first dictation after a pause), so a paste sent
 # then is lost. Wayland has no API to ask who has focus; AT-SPI does. A helper is started
-# when recording stops (so gi is loaded by paste time), and on "go" waits until an app
-# window is active again, printing its name, or "timeout".
+# when recording stops, keeps the active window cached until "go", then waits until an app
+# window is active, printing its name, or "timeout".
+# One hung app on the accessibility bus used to stall every paste by 2.5 s (2026-11-02:
+# nm-applet and evolution-alarm-notify spinning at 100% CPU): libatspi waits up to 15 s for
+# an app's first reply, then 0.8 s per call. Calls are capped at 100 ms and an app that
+# times out is skipped. Headless browsers report their windows as active, so they are skipped too.
 _FOCUS_WAITER = """
-import sys, time
+import select, sys, time
 import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi
-def active():
+Atspi.set_timeout(100, -1)
+skip = set()
+def headless(pid):
+    try:
+        return b'--headless' in open(f'/proc/{pid}/cmdline', 'rb').read()
+    except OSError:
+        return False
+def scan():
     d = Atspi.get_desktop(0)
     for i in range(d.get_child_count()):
         a = d.get_child_at_index(i)
-        for j in range(min(a.get_child_count(), 30) if a else 0):
-            w = a.get_child_at_index(j)
-            try:
+        if a is None:
+            continue
+        try:
+            pid = a.get_process_id()
+        except Exception:
+            continue
+        if pid in skip:
+            continue
+        if headless(pid):
+            skip.add(pid)
+            continue
+        try:
+            for j in range(min(a.get_child_count(), 30)):
+                w = a.get_child_at_index(j)
                 if w.get_state_set().contains(Atspi.StateType.ACTIVE):
-                    return f"{a.get_name()} | {w.get_name()[:60]}"
-            except Exception:
-                pass
-    return None
-active()  # warm up the accessibility connection
-sys.stdin.readline()
+                    return w, f"{a.get_name()} | {w.get_name()[:60]}"
+        except Exception:
+            skip.add(pid)
+    return None, None
+def is_active(w):
+    try:
+        return w is not None and w.get_state_set().contains(Atspi.StateType.ACTIVE)
+    except Exception:
+        return False
+win, name = scan()
+born = time.time()
+while not select.select([sys.stdin], [], [], 0.1)[0]:
+    if time.time() - born > 20:
+        sys.exit()
+    if not is_active(win):
+        win, name = scan()
+if not sys.stdin.readline():
+    sys.exit()
 start = time.time()
-while time.time() - start < 1.5:
-    name = active()
-    if name:
-        print(f"{name} (waited {time.time() - start:.2f}s)", flush=True)
+while not is_active(win):
+    if time.time() - start > 1.5:
+        print("timeout", flush=True)
         sys.exit()
     time.sleep(0.03)
-print("timeout", flush=True)
+    win, name = scan()
+print(f"{name} (waited {time.time() - start:.2f}s)", flush=True)
 """
 _focus_waiter = None
 
@@ -821,6 +1197,7 @@ def start_focus_waiter() -> None:
         return
     if _focus_waiter and _focus_waiter.poll() is None:
         _focus_waiter.kill()
+        threading.Thread(target=_focus_waiter.wait, daemon=True).start()
     try:
         _focus_waiter = subprocess.Popen(["/usr/bin/python3", "-c", _FOCUS_WAITER],
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -836,12 +1213,21 @@ def wait_for_focus() -> None:
     proc, _focus_waiter = _focus_waiter, None
     if not proc or proc.poll() is not None:
         return
+    # Read just the answer line: waiting for the helper to exit (gi teardown) cost ~60 ms.
+    out = None
     try:
-        out, _ = proc.communicate("go\n", timeout=2.5)
-        logger.info(f"Focus before paste: {out.strip() or 'unknown'}")
-    except subprocess.TimeoutExpired:
+        proc.stdin.write("go\n")
+        proc.stdin.flush()
+        if select.select([proc.stdout], [], [], 2.0)[0]:
+            out = proc.stdout.readline()
+    except (OSError, ValueError):
+        pass
+    if out is None:
         proc.kill()
         logger.info("Focus before paste: helper timed out")
+    else:
+        logger.info(f"Focus before paste: {out.strip() or 'unknown'}")
+    threading.Thread(target=proc.wait, daemon=True).start()
 
 
 def _execute_paste(method: str, text: str) -> bool:
@@ -933,6 +1319,7 @@ class AudioRecorderDaemon:
         self.recording_start_time: Optional[float] = None
         self.process: Optional[subprocess.Popen] = None
         self.output_file: Optional[str] = None
+        self.vad_stream: Optional[VadStream] = None   # Silero over the WAV being recorded (Linux)
         self._av_recorder = None
         # Apple streaming state
         self._av_engine = None
@@ -1062,6 +1449,14 @@ class AudioRecorderDaemon:
         self.is_recording = True
         self.recording_start_time = time.time()
         logger.info(f"Recording started, parecord PID: {self.process.pid}")
+        if self.vad_stream is not None:
+            self.vad_stream.stop()
+        self.vad_stream = None
+        if ENABLE_VAD:
+            try:
+                self.vad_stream = VadStream(self.output_file, background=True)
+            except Exception as e:
+                logger.warning(f"VAD stream not started: {e}")
         play_sound(SOUND_START)
         send_notification("Recording...")
         update_status("recording")
@@ -1449,7 +1844,7 @@ class AudioRecorderDaemon:
         self.is_recording = False
 
         if self.process:
-            time.sleep(TRAILING_SPEECH_DELAY)
+            wait_for_speech_end(self.output_file, self.vad_stream)
             logger.info(f"Stopping parecord process {self.process.pid}")
             self.process.send_signal(signal.SIGINT)
             try:
@@ -1483,6 +1878,8 @@ class AudioRecorderDaemon:
             except Exception:
                 pass
             self._av_recorder = None
+        if self.vad_stream is not None:
+            self.vad_stream.stop()
         if self.process and self.process.poll() is None:
             self.process.terminate()
 
@@ -1510,6 +1907,84 @@ def _parakeet_q8_dir() -> Optional[Path]:
     return out
 
 
+def _use_cuda_graph_decoder(model, rt, sess_options) -> None:
+    """Replay Parakeet's decoder_joint step as a CUDA graph.
+
+    onnx-asr runs decoder_joint once per TDT step (15-100 per dictation) with
+    numpy in/out: ~0.5 ms of ORT launch, copy and sync overhead around ~0.1 ms
+    of GPU work. With fixed device buffers and two captured graphs (one per
+    LSTM state buffer, swapped when a token is emitted) a step takes ~0.27 ms.
+    Same tokens, same VRAM. Also sets model.wake_gpu, one ~0.3 ms step.
+    """
+    import numpy as np
+
+    asr = model.asr
+    path = asr._decoder_joint._model_path
+    asr._decoder_joint = None  # free the plain session before building its replacement
+    sess = rt.InferenceSession(path, sess_options, providers=[
+        ("CUDAExecutionProvider", {"arena_extend_strategy": "kSameAsRequested", "enable_cuda_graph": "1"})])
+    shapes = {i.name: i.shape for i in sess.get_inputs()}
+    frame_shape = (1, shapes["encoder_outputs"][1], 1)
+    zero_state = np.zeros((shapes["input_states_1"][0], 1, shapes["input_states_1"][2]), np.float32)
+    dev = lambda a: rt.OrtValue.ortvalue_from_numpy(a, "cuda", 0)
+    frame = dev(np.zeros(frame_shape, np.float32))
+    target = dev(np.full((1, 1), asr._blank_idx, np.int32))
+    logits = dev(np.zeros((1, 1, 1, sess.get_outputs()[0].shape[-1]), np.float32))
+    inputs = {"encoder_outputs": frame, "targets": target, "target_length": dev(np.ones(1, np.int32))}
+    outputs = {"outputs": logits, "prednet_lengths": dev(np.ones(1, np.int32))}
+    states = [(dev(zero_state), dev(zero_state)) for _ in range(2)]
+    graphs = []
+    for i in range(2):  # graph i reads state buffer i and writes the other one
+        io = sess.io_binding()
+        for name, v in {**inputs, "input_states_1": states[i][0], "input_states_2": states[i][1]}.items():
+            io.bind_ortvalue_input(name, v)
+        for name, v in {**outputs, "output_states_1": states[1 - i][0], "output_states_2": states[1 - i][1]}.items():
+            io.bind_ortvalue_output(name, v)
+        ro = rt.RunOptions()
+        ro.add_run_config_entry("gpu_graph_id", str(i + 1))
+        for _ in range(3):  # a regular run, the capture, a replay
+            sess.run_with_iobinding(io, ro)
+        graphs.append((io, ro))
+    blank, vocab, max_tokens = asr._blank_idx, asr._vocab_size, asr._max_tokens_per_step
+
+    def decoding(encoder_out, encoder_out_lens, **kwargs):
+        # onnx-asr's _AsrWithTransducerDecoding._decoding without logprobs (unused here)
+        for encodings, n in zip(encoder_out, encoder_out_lens):
+            enc = np.ascontiguousarray(encodings[:n])
+            for s in states:
+                s[0].update_inplace(zero_state)
+                s[1].update_inplace(zero_state)
+            last = np.full((1, 1), blank, np.int32)
+            target.update_inplace(last)
+            cur, tokens, timestamps = 0, [], []
+            t = emitted = 0
+            while t < n:
+                frame.update_inplace(enc[t].reshape(frame_shape))
+                sess.run_with_iobinding(*graphs[cur])
+                out = logits.numpy().reshape(-1)
+                token = int(out[:vocab].argmax())
+                step = int(out[vocab:].argmax())
+                if token != blank:
+                    cur = 1 - cur
+                    tokens.append(token)
+                    timestamps.append(t)
+                    emitted += 1
+                    if token != last[0, 0]:
+                        last[0, 0] = token
+                        target.update_inplace(last)
+                if step > 0:
+                    t += step
+                    emitted = 0
+                elif token == blank or emitted == max_tokens:
+                    t += 1
+                    emitted = 0
+            yield tokens, timestamps, None
+
+    asr._decoder_joint = sess
+    asr._decoding = decoding
+    model.wake_gpu = lambda: sess.run_with_iobinding(*graphs[0])
+
+
 def _load_parakeet_cuda(onnx_asr, rt):
     """Load Parakeet on CUDA with the smallest VRAM footprint that keeps speed.
 
@@ -1521,16 +1996,24 @@ def _load_parakeet_cuda(onnx_asr, rt):
     providers = [("CUDAExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"}),
                  "CPUExecutionProvider"]
     logger.info(f"onnxruntime providers: {providers}, weights={PARAKEET_WEIGHTS}")
+    # One intra-op thread per session: the heavy ops run on the GPU, and idle
+    # pool threads spinning between steps slowed the decode loop (-15 ms on
+    # short clips). The 7 resamplers onnx-asr builds go on the CPU: input is
+    # always 16 kHz, so they never run, but on CUDA they held 74 MiB of VRAM.
+    so = rt.SessionOptions()
+    so.intra_op_num_threads = 1
+    options = {"providers": providers, "sess_options": so,
+               "resampler_config": {"providers": ["CPUExecutionProvider"], "sess_options": so}}
     model = None
     if PARAKEET_WEIGHTS == "q8":
         q8_dir = _parakeet_q8_dir()
         if q8_dir is not None:
             try:
-                model = onnx_asr.load_model(PARAKEET_MODEL, q8_dir, quantization="q8", providers=providers)
+                model = onnx_asr.load_model(PARAKEET_MODEL, q8_dir, quantization="q8", **options)
             except Exception as e:
                 logger.warning(f"8-bit weights failed to load ({e}), using fp32")
     if model is None:
-        model = onnx_asr.load_model(PARAKEET_MODEL, providers=providers)
+        model = onnx_asr.load_model(PARAKEET_MODEL, **options)
 
     # Attention memory grows with clip length (a 120 s dictation adds ~1 GB),
     # and ORT's arena keeps whatever it grew to. Shrinking the encoder's arena
@@ -1544,6 +2027,22 @@ def _load_parakeet_cuda(onnx_asr, rt):
         run = encoder.run
         encoder.run = lambda output_names, input_feed, run_options=None: run(
             output_names, input_feed, run_options or shrink)
+    decoder_path = getattr(getattr(getattr(model, "asr", None), "_decoder_joint", None), "_model_path", None)
+    # The graph decoder replaces onnx-asr's private _decoding, so only on the version it was checked against.
+    from importlib.metadata import version
+    try:
+        onnx_asr_version = version("onnx-asr")
+    except Exception:
+        onnx_asr_version = None
+    if decoder_path and onnx_asr_version != "0.10.2":
+        logger.info(f"onnx-asr {onnx_asr_version} (not 0.10.2): using its own decode loop")
+    elif decoder_path:
+        try:
+            _use_cuda_graph_decoder(model, rt, so)
+        except Exception as e:
+            logger.warning(f"CUDA-graph decoder unavailable ({e}); using onnx-asr's decode loop")
+        if model.asr._decoder_joint is None:  # rebuilt here, once the failed session is gone
+            model.asr._decoder_joint = rt.InferenceSession(decoder_path, so, providers=providers)
     return model
 
 
@@ -1553,6 +2052,8 @@ class TranscriptionPipeline:
     def __init__(self):
         logger.info(f"Initializing TranscriptionPipeline (engine={ENGINE}, model={WHISPER_MODEL}, device={DEVICE}, polishing={ENABLE_POLISHING})")
         self.engine = ENGINE
+        self.gpu_used = 0.0  # time.monotonic() of the last GPU call, see wake_gpu()
+        self.cuda = False    # Parakeet on CUDA, see warm_up()
 
         if self.engine == "apple-streaming":
             # No model to load — SFSpeechRecognizer runs inside AudioRecorderDaemon.
@@ -1573,6 +2074,7 @@ class TranscriptionPipeline:
             available = rt.get_available_providers()
             if "CUDAExecutionProvider" in available:
                 self.model = _load_parakeet_cuda(onnx_asr, rt)
+                self.cuda = True
             else:
                 providers = [p for p in available
                              if p not in ("CoreMLExecutionProvider", "TensorrtExecutionProvider")]
@@ -1603,6 +2105,42 @@ class TranscriptionPipeline:
 
         logger.info("TranscriptionPipeline initialized")
 
+    def wake_gpu(self) -> None:
+        """Keep the GPU at full clocks while the user is talking.
+
+        After ~16 s without work the GPU drops to its idle clocks (P8, memory
+        at 405 instead of 7000 MHz on a GTX 1660 Super) and the next CUDA call
+        takes ~15 ms to bring it back. One decoder step when recording starts,
+        and every 5 s while it runs, moves that wake-up out of the transcription.
+        """
+        wake = getattr(getattr(self, "model", None), "wake_gpu", None)
+        if wake is None or time.monotonic() - self.gpu_used < 5:
+            return
+        try:
+            wake()
+        except Exception as e:
+            logger.warning(f"GPU wake-up failed: {e}")
+        self.gpu_used = time.monotonic()
+
+    def warm_up(self) -> None:
+        """Transcribe silence while the user speaks the first dictation after load.
+
+        CUDA loads kernels lazily, so the first transcription took ~300 ms
+        instead of ~90. Two dummy runs (3 s and 9 s of audio, ~0.3 s in total)
+        load what typical lengths need.
+        """
+        if not self.cuda:
+            return  # CUDA loads kernels lazily; CPU and CoreML don't need this
+        import numpy as np
+        started = time.monotonic()
+        try:
+            for seconds in (3, 9):
+                self.model.recognize(np.zeros(SAMPLE_RATE * seconds, np.float32))
+        except Exception as e:
+            logger.warning(f"Warm-up failed: {e}")
+        self.gpu_used = time.monotonic()
+        logger.info(f"Warm-up took {self.gpu_used - started:.2f}s")
+
     def process(self, audio_path: str) -> str:
         """Full pipeline: transcribe + post-process + paste."""
         logger.info(f"Processing audio file: {audio_path}")
@@ -1614,6 +2152,7 @@ class TranscriptionPipeline:
         try:
             if self.engine == "parakeet":
                 raw_text = self.model.recognize(audio_path)
+                self.gpu_used = time.monotonic()
                 logger.info(f"Transcription complete ({len(raw_text)} chars)")
             else:
                 segments, _ = self.whisper.transcribe(
@@ -1762,23 +2301,30 @@ class TranscriptionDaemon:
     def __init__(self):
         self.recorder = AudioRecorderDaemon()
         self.pipeline = TranscriptionPipeline()
+        if ENABLE_VAD:
+            try:
+                _get_vad_model()
+            except Exception as e:
+                logger.warning(f"Silero VAD unavailable: {e}")
         self.last_activity_time = time.time()
         self.idle_timeout = IDLE_TIMEOUT
 
     def _process_audio(self, audio_file: str) -> None:
         """Process recorded audio: VAD -> normalize -> transcribe."""
         try:
-            # VAD trimming — skip transcription if no speech
-            audio_file = vad_trim_audio(audio_file)
-            if audio_file is None:
+            # VAD trimming — skip transcription if no speech. Both steps rewrite the file in place.
+            if vad_trim_audio(audio_file, self.recorder.vad_stream) is None:
                 return
 
             # Audio normalization
-            audio_file = normalize_audio(audio_file)
+            normalize_audio(audio_file)
 
             self.pipeline.process(audio_file)
         finally:
-            # Cleanup temp file
+            if self.recorder.vad_stream is not None:
+                self.recorder.vad_stream.stop()
+                self.recorder.vad_stream = None
+            # Cleanup temp file (also when VAD found no speech, which used to leak it)
             if audio_file and os.path.exists(audio_file):
                 try:
                     os.unlink(audio_file)
@@ -1787,7 +2333,10 @@ class TranscriptionDaemon:
 
     def start_recording(self) -> bool:
         """Start recording. Returns True on success."""
-        return self.recorder.start_recording()
+        started = self.recorder.start_recording()
+        if started:
+            self.pipeline.wake_gpu()
+        return started
 
     def stop_and_process(self) -> None:
         """Stop recording and process."""
@@ -2092,6 +2641,7 @@ def main():
         # Auto-start recording on first launch (the user pressed the hotkey to get here)
         logger.info("Daemon ready, auto-starting first recording...")
         start_recording()
+        daemon.pipeline.warm_up()  # runs while the user is talking
 
         logger.info("Daemon loop started, model loaded and ready")
 
@@ -2105,6 +2655,9 @@ def main():
                 elif sig == signal.SIGUSR1:
                     logger.info("Received stop recording signal")
                     daemon.stop_and_process()
+
+            if daemon.recorder.is_recording:
+                daemon.pipeline.wake_gpu()
 
             # Check for max recording duration
             if (MAX_RECORDING_SECONDS > 0

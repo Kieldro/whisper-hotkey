@@ -143,7 +143,9 @@ Copy `.env.example` to `.env` and edit as needed:
 | `OPENAI_API_KEY` | — | Required only if polishing is enabled |
 | `IDLE_TIMEOUT` | `600` | Seconds idle before the daemon exits and unloads the model (0 = never) |
 | `MAX_RECORDING_SECONDS` | `120` | Auto-stop a recording after this long (0 = no limit) |
-| `TRAILING_SPEECH_DELAY` | `0.5` | Seconds to keep recording after the stop press (apple-streaming caps it at 0.3) |
+| `TRAILING_SPEECH_DELAY` | `0.5` | Most seconds to keep recording after the stop press (apple-streaming caps it at 0.3). On Linux the tail ends sooner once VAD hears no speech |
+| `STOP_TAIL_MIN` | `0.1` | Linux: seconds to keep recording after the stop press when no speech is going on |
+| `STOP_TAIL_QUIET` | `0.2` | Linux: seconds of non-speech that end the tail when the press lands mid-word |
 | `VOCABULARY_HINTS` | `Claude,Anthropic` | Comma-separated words to bias recognition toward (apple-streaming and whisper; Parakeet has no hint support, use `replacements.json`) |
 | `VOCABULARY_FILE` | `vocabulary.txt` | Extra hints, one per line (`#` comments), merged with `VOCABULARY_HINTS`. Git-ignored |
 
