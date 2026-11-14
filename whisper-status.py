@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Floating status overlay for whisper-hotkey on GNOME.
-Watches the status JSON file and displays a small widget in the corner.
+Watches the status JSON file and displays a small pill at the top centre of the monitor.
 """
 
 import json
@@ -158,22 +158,20 @@ class StatusOverlay(Gtk.Window):
             monitor = display.get_monitor_at_point(x, y)
         else:
             monitor = display.get_primary_monitor() or display.get_monitor(0)
-        geom = monitor.get_geometry()
-        self.resize(1, 1)  # force size recalc
-
-        # Wait for allocation
-        GLib.idle_add(self._do_position, geom)
-
-    def _do_position(self, geom):
+        self.resize(1, 1)  # shrink to the new label
         if self._custom_position:
             self.move(*self._custom_position)
-            return False
-        alloc = self.get_allocation()
-        # Top-right corner (default)
-        x = geom.x + geom.width - alloc.width - 16
-        y = geom.y + 8
+            return
+        # Centred on the monitor, just below GNOME's top bar: x from the full
+        # monitor rect (the work area is also narrowed by the dock), y from the
+        # work area (the top bar is 32 px on the primary monitor).
+        geom = monitor.get_geometry()
+        # The preferred size already reflects the new label; the allocation
+        # still has the previous state's width until the next frame.
+        width = self.get_preferred_size()[1].width
+        x = geom.x + (geom.width - width) // 2
+        y = monitor.get_workarea().y + 8
         self.move(x, y)
-        return False
 
     def _on_button_press(self, widget, event):
         if event.button == 1:
