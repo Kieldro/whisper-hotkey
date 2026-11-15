@@ -321,15 +321,15 @@ def cleanup_status() -> None:
         logger.debug(f"Failed to remove status file: {e}")
 
 
-def _evdev_shift_held() -> bool:
-    """True if Left/Right Shift is down on any keyboard evdev node we can open."""
+def _evdev_shift_keys():
+    """Yield (device path, key code) for each Left/Right Shift that is down on a keyboard evdev node."""
     import fcntl
     import glob
     # EVIOCGKEY(len) = _IOC(_IOC_READ, 'E', 0x18, len): bitmask of keys currently down
     key_bytes = 96  # KEY_MAX (0x2ff) / 8, rounded up
     eviocgkey = (2 << 30) | (key_bytes << 16) | (ord('E') << 8) | 0x18
-    paths = set(glob.glob("/dev/input/by-id/*-event-kbd") + glob.glob("/dev/input/by-path/*-event-kbd"))
-    for path in paths:
+    links = glob.glob("/dev/input/by-id/*-event-kbd") + glob.glob("/dev/input/by-path/*-event-kbd")
+    for path in sorted({os.path.realpath(p) for p in links}):
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
         except OSError:
@@ -342,8 +342,39 @@ def _evdev_shift_held() -> bool:
             os.close(fd)
         for code in (42, 54):  # KEY_LEFTSHIFT, KEY_RIGHTSHIFT
             if state[code // 8] & (1 << (code % 8)):
-                return True
-    return False
+                yield path, code
+
+
+def _evdev_shift_held() -> bool:
+    """True if Left/Right Shift is down on any keyboard evdev node we can open."""
+    return next(_evdev_shift_keys(), None) is not None
+
+
+def _evdev_release_shift() -> bool:
+    """Lift a Shift the user is still holding, so the next key arrives unshifted. True if one was lifted.
+
+    A virtual keyboard (ydotool) can't release a key that is down on another keyboard: the
+    compositor counts presses across the seat. Writing the key-up to the keyboard's own evdev
+    node does (needs write access, same uaccess rule as reading). The real key-up later is a
+    no-op, and Shift comes back with the keyboard's next report while it is still held.
+    """
+    import struct
+    lifted = False
+    for path, code in _evdev_shift_keys():
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as e:
+            logger.info(f"Can't lift held Shift on {path}: {e}")
+            continue
+        try:
+            # struct input_event {timeval; u16 type; u16 code; s32 value}: EV_KEY up, then EV_SYN
+            os.write(fd, struct.pack("llHHi", 0, 0, 1, code, 0) + struct.pack("llHHi", 0, 0, 0, 0, 0))
+            lifted = True
+        except OSError as e:
+            logger.info(f"Can't lift held Shift on {path}: {e}")
+        finally:
+            os.close(fd)
+    return lifted
 
 
 def _load_x11():
@@ -2329,6 +2360,11 @@ class TranscriptionPipeline:
                              'tell application "System Events" to key code 36'],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 elif SESSION_TYPE == "wayland":
+                    # Still holding Shift would make this Shift+Enter (a new line in chat apps),
+                    # so the message only went out once the user had let go in time.
+                    if _evdev_release_shift():
+                        logger.info("Shift still held: lifted it for the Enter")
+                        time.sleep(0.03)
                     subprocess.run(['ydotool', 'key', '28:1', '28:0'],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 else:
