@@ -2339,10 +2339,11 @@ class TranscriptionPipeline:
             # If Shift is held during paste, press Enter to submit
             if submit_after_paste or (not IS_MACOS and is_shift_held()):
                 logger.info("Shift-to-submit: pressing Enter")
-                # Wait for the app to take the paste. On Wayland, VTE terminals fetch PRIMARY
-                # asynchronously, so an Enter sent 0.2s later could land before the text.
+                # Wait for the app to take the paste. On Wayland the app fetches the selection
+                # asynchronously, so an Enter sent at once could land before the text. 0.6s was
+                # a safe guess that felt slow; raise SUBMIT_DELAY if messages go out empty.
                 time.sleep(SUBMIT_DELAY if SUBMIT_DELAY is not None
-                           else (0.6 if SESSION_TYPE == "wayland" else 0.2))
+                           else (0.25 if SESSION_TYPE == "wayland" else 0.2))
                 if IS_MACOS:
                     try:
                         from Quartz import (CGEventCreateKeyboardEvent, CGEventSetFlags,
