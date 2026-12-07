@@ -1,5 +1,5 @@
 """What post_transcribe pastes: back-to-back dictations into the same field
-must not run together, and replacements.json fixes known misrecognitions.
+must not run together, and replacements fix known misrecognitions.
 Clipboard, paste, sounds and notifications are stubbed; no mic or model.
 
     venv/bin/python test_paste_output.py
@@ -46,6 +46,14 @@ def test_return_value_and_status_have_no_separator():
 
 
 def test_replacements_fix_known_misrecognitions():
+    # The real replacements.json is each user's own and git-ignored: use a fixture.
+    import json, tempfile, time
+    fixture = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    json.dump({"light LLM": "LiteLLM", "Kotex": "Codex", "code X": "Codex", "Full sack": "fullstack",
+               "open AI": "OpenAI", "non-ethic": "non-epic"}, fixture)
+    fixture.close()
+    os.utime(fixture.name, (time.time() + 5, time.time() + 5))
+    mod.REPLACEMENTS_FILE = fixture.name
     cases = {
         "Should we do the cut over to light LLM?": "Should we do the cut over to LiteLLM?",
         "the options for Kotex or code X": "the options for Codex or Codex",
@@ -55,6 +63,7 @@ def test_replacements_fix_known_misrecognitions():
     }
     for heard, want in cases.items():
         assert mod.apply_word_replacements(heard) == want, (heard, mod.apply_word_replacements(heard))
+    os.unlink(fixture.name)
 
 
 if __name__ == "__main__":

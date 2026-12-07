@@ -26,6 +26,16 @@ The model stays loaded in memory so subsequent uses are instant.
 
 ## Quick Start
 
+**macOS** (needs [Homebrew](https://brew.sh) and Python 3.10+):
+
+```bash
+git clone -b mac https://github.com/Kieldro/whisper-hotkey.git
+cd whisper-hotkey
+./install.sh        # pick option 3 (Apple on-device, live transcript) or press Enter
+```
+
+**Linux:**
+
 ```bash
 git clone https://github.com/Kieldro/whisper-hotkey.git
 cd whisper-hotkey
@@ -46,8 +56,9 @@ The installer auto-detects your OS and handles dependencies, Python environment,
 - Configures Option+Space hotkey in `~/.config/skhd/skhdrc`
 - Starts the skhd launchd service (`skhd --start-service`)
 
-**After install — grant Accessibility permission:**
-System Settings > Privacy & Security > Accessibility > add skhd
+**After install, grant skhd three permissions** (System Settings > Privacy & Security): Accessibility (to paste), Microphone, and Speech Recognition. Also turn on Dictation (System Settings > Keyboard). The daemon runs under skhd, so the grants belong to skhd, not Terminal. Then press Option+Space, speak, and press it again.
+
+**Updates:** the daemon checks daily for a newer version of this checkout, fast-forwards it if you have no local changes, and restarts itself once idle. Turn it off with `AUTO_UPDATE=false`. The Apple engine itself updates with macOS, not with this project.
 
 **Recommended engine (Apple Silicon): Parakeet TDT 0.6b-v3** — ~0.3s transcription, built-in punctuation, 25 European languages, beats any faster-whisper size on this hardware. This is the installer default and what `ENGINE=parakeet` selects. `ENGINE=apple-streaming` needs no model download and streams a live transcript; grant Speech Recognition on first use.
 
@@ -186,7 +197,7 @@ The pill shows the state of each dictation and always ends with a result. On mac
 
 Taps shorter than half a second produce no message, sound or banner. Failures and empty recordings of real length append a system snapshot to `~/Library/Logs/whisper-hotkey/diag.log` (Linux: the runtime dir) with the input devices, permissions and apps holding the mic.
 
-Edits to `replacements.json` and `vocabulary.txt` apply to the next dictation without a restart.
+Your own word fixes go in `replacements.json` (created from `replacements.example.json` by the installer, git-ignored) and extra vocabulary in `vocabulary.txt`. Edits to either apply to the next dictation without a restart.
 
 ## Troubleshooting
 
@@ -199,6 +210,8 @@ Edits to `replacements.json` and `vocabulary.txt` apply to the next dictation wi
 **Not pasting (Linux)** — make sure `xdotool` (X11) or `ydotool` (Wayland) is installed and working.
 
 **Model download fails** — models download on first run. Check your internet connection and try running the daemon manually to see errors.
+
+**Nothing happens, or "No signal from <mic>" (macOS)** — check the three skhd permissions above, the Mic is the one selected in System Settings > Sound > Input, and no call app is holding it. After a call ends, switch the input device once. The log (`tail -f $TMPDIR/whisper-hotkey.log`) names the input device and level for every recording, and failures append details to `~/Library/Logs/whisper-hotkey/diag.log`; attach that when reporting a problem.
 
 **Hotkey not working (macOS)** — verify skhd is running (`launchctl list | grep skhd`). Restart with `skhd --restart-service` (not `brew services`, which would start a second skhd that runs every hotkey twice). Check the binding exists in `~/.config/skhd/skhdrc`.
 
