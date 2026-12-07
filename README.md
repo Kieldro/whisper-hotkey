@@ -26,6 +26,16 @@ The model stays loaded in memory so subsequent uses are instant.
 
 ## Quick Start
 
+**macOS** (needs [Homebrew](https://brew.sh) and Python 3.10+):
+
+```bash
+git clone -b mac https://github.com/Kieldro/whisper-hotkey.git
+cd whisper-hotkey
+./install.sh        # pick option 3 (Apple on-device, live transcript) or press Enter
+```
+
+**Linux:**
+
 ```bash
 git clone https://github.com/Kieldro/whisper-hotkey.git
 cd whisper-hotkey
@@ -46,8 +56,9 @@ The installer auto-detects your OS and handles dependencies, Python environment,
 - Configures Option+Space hotkey in `~/.config/skhd/skhdrc`
 - Starts the skhd launchd service (`skhd --start-service`)
 
-**After install — grant Accessibility permission:**
-System Settings > Privacy & Security > Accessibility > add skhd
+**After install, grant skhd three permissions** (System Settings > Privacy & Security): Accessibility (to paste), Microphone, and Speech Recognition. Also turn on Dictation (System Settings > Keyboard). The daemon runs under skhd, so the grants belong to skhd, not Terminal. Then press Option+Space, speak, and press it again.
+
+**Updates:** the daemon checks daily for a newer version of this checkout, fast-forwards it if you have no local changes, and restarts itself once idle. Turn it off with `AUTO_UPDATE=false`. The Apple engine itself updates with macOS, not with this project.
 
 **Recommended engine (Apple Silicon): Parakeet TDT 0.6b-v3** — ~0.3s transcription, built-in punctuation, 25 European languages, beats any faster-whisper size on this hardware. This is the installer default and what `ENGINE=parakeet` selects. `ENGINE=apple-streaming` needs no model download and streams a live transcript; grant Speech Recognition on first use.
 
@@ -149,6 +160,10 @@ Copy `.env.example` to `.env` and edit as needed:
 | `STOP_TAIL_QUIET` | `0.2` | Linux: seconds of non-speech that end the tail when the press lands mid-word |
 | `VOCABULARY_HINTS` | `Claude,Anthropic` | Comma-separated words to bias recognition toward (apple-streaming and whisper; Parakeet has no hint support, use `replacements.json`) |
 | `VOCABULARY_FILE` | `vocabulary.txt` | Extra hints, one per line (`#` comments), merged with `VOCABULARY_HINTS`. Git-ignored |
+| `NOTIFICATIONS` | `auto` | Desktop banners: `all`, `errors`, `none`, or `auto` (errors only while the status pill is running, everything when it isn't). `ENABLE_NOTIFICATIONS=false` also means none |
+| `SOUND_ERROR` | Basso (macOS) | Sound for failures and empty recordings, alongside `SOUND_START` / `SOUND_PASTE` |
+| `PILL_POSITION` | `bottom` | macOS: `bottom` (centred above the Dock, near the text you dictate into) or `top` |
+| `PILL_HIDE_FROM_SHARING` | `true` | macOS: keep the status pill out of screen shares and screenshots |
 | `AUTO_UPDATE` | `true` | Fast-forward the checkout to its upstream branch while the daemon runs, then restart on the new version once idle. Skipped if the checkout has local changes or unpushed commits; an update that fails to import is rolled back. Run by hand: `scripts/update.sh` |
 | `AUTO_UPDATE_INTERVAL` | `86400` | Seconds between update checks (daily; minimum 60) |
 
@@ -165,6 +180,27 @@ Hotkey press
 
 The daemon (`transcribe-daemon.py`) loads the model once and stays resident (configurable via `IDLE_TIMEOUT`). First launch plays a wind chime while the model loads, then auto-starts recording.
 
+## Status pill
+
+The pill shows the state of each dictation and always ends with a result. On macOS a four-bar meter shows the live input level and "Listening on <mic>" names the device.
+
+| Pill says | Meaning |
+|-----------|---------|
+| Starting / Loading Parakeet | The daemon is starting; recording begins by itself |
+| No audio from <mic> | The mic delivered no audio at all after 1.5 s (unplugged, or another app holds it) |
+| <mic> is silent, muted? | Audio arrives but it is digital silence: check the mic's mute switch and the macOS input |
+| Mic changed, stop and retry | The input device changed mid-recording (headset, call ended); the recording is likely dead |
+| Hearing you, no words yet | Sound for 4 s but the recognizer hasn't produced text yet |
+| Processing | You pressed stop; transcribing and pasting |
+| Pasted / Pasted and sent / Copied, press Cmd+V | Success (green, hides after about a second) |
+| Heard sound, no words (peak -22 dB) | The mic works but the recognizer returned nothing |
+| No signal from <mic> | Nothing usable was recorded |
+| Paste failed. The text is on the clipboard | Press Cmd+V (Ctrl+V on Linux); Enter is never sent after a failed paste |
+
+Taps shorter than half a second produce no message, sound or banner. Failures and empty recordings of real length append a system snapshot to `~/Library/Logs/whisper-hotkey/diag.log` (Linux: the runtime dir) with the input devices, permissions and apps holding the mic.
+
+Your own word fixes go in `replacements.json` (created from `replacements.example.json` by the installer, git-ignored) and extra vocabulary in `vocabulary.txt`. Edits to either apply to the next dictation without a restart.
+
 ## Troubleshooting
 
 **Daemon won't start** — check logs for errors. Kill any existing instance with `pkill -f transcribe-daemon` and retry.
@@ -176,6 +212,8 @@ The daemon (`transcribe-daemon.py`) loads the model once and stays resident (con
 **Not pasting (Linux)** — make sure `xdotool` (X11) or `ydotool` (Wayland) is installed and working.
 
 **Model download fails** — models download on first run. Check your internet connection and try running the daemon manually to see errors.
+
+**Nothing happens, or "No signal from <mic>" (macOS)** — check the three skhd permissions above, the Mic is the one selected in System Settings > Sound > Input, and no call app is holding it. After a call ends, switch the input device once. The log (`tail -f $TMPDIR/whisper-hotkey.log`) names the input device and level for every recording, and failures append details to `~/Library/Logs/whisper-hotkey/diag.log`; attach that when reporting a problem.
 
 **Hotkey not working (macOS)** — verify skhd is running (`launchctl list | grep skhd`). Restart with `skhd --restart-service` (not `brew services`, which would start a second skhd that runs every hotkey twice). Check the binding exists in `~/.config/skhd/skhdrc`.
 

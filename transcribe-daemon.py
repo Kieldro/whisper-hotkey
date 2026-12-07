@@ -5,6 +5,7 @@ More Superwhisper-like UX: hold key to record, release to transcribe.
 """
 
 import os
+import math
 import sys
 import re
 import json
@@ -54,19 +55,28 @@ AUTO_PASTE = os.getenv("AUTO_PASTE", "true").lower() == "true"
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 
 
+_ENV_ERRORS: list = []
+
+
 def _env_number(name: str, default, cast):
+    """Parse a numeric .env value. A bad one is collected and reported by
+    validate_config, which can notify; exiting here would die before any
+    notification exists and the hotkey would silently do nothing."""
     raw = os.getenv(name, str(default))
     try:
         return cast(raw)
     except ValueError:
-        print(f"Error: {name}='{raw}' is not a valid {cast.__name__}", file=sys.stderr)
-        sys.exit(1)
+        _ENV_ERRORS.append(f"{name}='{raw}' is not a valid {cast.__name__}")
+        return cast(default)
 
 
 IDLE_TIMEOUT = _env_number("IDLE_TIMEOUT", 600, int)
 SAMPLE_RATE = 16000
 MAX_RECORDING_SECONDS = _env_number("MAX_RECORDING_SECONDS", 120, int)
 TRAILING_SPEECH_DELAY = _env_number("TRAILING_SPEECH_DELAY", 0.5, float)
+# Below -80 dBFS is a dead input (muted, unplugged, or another app holds it),
+# well under any real mic's noise floor.
+MIC_SILENCE_PEAK = 1e-4
 
 # Feature configs
 ENABLE_VAD = os.getenv("ENABLE_VAD", "true").lower() == "true"
@@ -95,9 +105,24 @@ def load_vocabulary() -> list:
 # Proper nouns / jargon the recognizer should expect: Apple's contextualStrings
 # and faster-whisper's hotwords. Parakeet has no equivalent.
 VOCABULARY_HINTS = load_vocabulary()
+_vocabulary_mtime = None
+
+
+def refresh_vocabulary() -> None:
+    """Re-read vocabulary.txt when it changed; called at each recording start."""
+    global VOCABULARY_HINTS, _vocabulary_mtime
+    mtime = _mtime(VOCABULARY_FILE)
+    if _vocabulary_mtime is None:
+        _vocabulary_mtime = mtime
+    elif mtime != _vocabulary_mtime:
+        _vocabulary_mtime = mtime
+        VOCABULARY_HINTS = load_vocabulary()
 PASTE_METHOD = os.getenv("PASTE_METHOD", "auto")
 SUBMIT_DELAY = float(os.getenv("SUBMIT_DELAY")) if os.getenv("SUBMIT_DELAY") else None  # seconds between paste and shift-to-submit Enter
 ENABLE_NOTIFICATIONS = os.getenv("ENABLE_NOTIFICATIONS", "true").lower() == "true"
+# all | errors | none | auto (errors while the status pill is up, all otherwise)
+NOTIFICATIONS = os.getenv("NOTIFICATIONS", "auto").lower()
+_pill_alive = False
 RESTORE_CLIPBOARD = os.getenv("RESTORE_CLIPBOARD", "false").lower() == "true"
 # Trailing space so a second dictation into the same field doesn't run on ("freezeEveryone").
 APPEND_SPACE = os.getenv("APPEND_SPACE", "true").lower() == "true"
@@ -146,6 +171,94 @@ def _sfs_norm_words(s: str) -> list:
     return _SFS_WORD_RE.findall(s.lower())
 
 
+def _default_input_name() -> str:
+    """Name of the system default input, which AVAudioEngine records from."""
+    try:
+        from AVFoundation import AVCaptureDevice, AVMediaTypeAudio
+        dev = AVCaptureDevice.defaultDeviceWithMediaType_(AVMediaTypeAudio)
+        return str(dev.localizedName()) if dev else "no input device"
+    except Exception:
+        return "unknown input"
+
+
+DIAG_FILE = (os.path.expanduser("~/Library/Logs/whisper-hotkey/diag.log") if IS_MACOS
+             else os.path.join(RUNTIME_DIR, "whisper-hotkey-diag.log"))
+
+
+def _input_devices() -> list:
+    try:
+        from AVFoundation import AVCaptureDevice, AVMediaTypeAudio
+        return [str(d.localizedName()) for d in AVCaptureDevice.devicesWithMediaType_(AVMediaTypeAudio)]
+    except Exception as exc:
+        return [f"unavailable: {exc!r}"]
+
+
+def _auth_states() -> str:
+    """Mic and Speech Recognition grants as the daemon's own process sees them."""
+    out = []
+    try:
+        from AVFoundation import AVCaptureDevice, AVMediaTypeAudio
+        out.append(f"mic={AVCaptureDevice.authorizationStatusForMediaType_(AVMediaTypeAudio)}")
+    except Exception as exc:
+        out.append(f"mic=? ({exc!r})")
+    try:
+        from Speech import SFSpeechRecognizer
+        out.append(f"speech={SFSpeechRecognizer.authorizationStatus()}")
+    except Exception as exc:
+        out.append(f"speech=? ({exc!r})")
+    return " ".join(out) + "  (3=authorized)"
+
+
+def _run_text(cmd: list, timeout: float = 5) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout.strip()
+    except Exception as exc:
+        return f"{cmd[0]} failed: {exc!r}"
+
+
+def write_diag(reason: str, summary: str) -> None:
+    """Append a system snapshot for a failed recording to DIAG_FILE.
+
+    Failures are intermittent and the evidence (who holds the mic, which
+    inputs exist) is gone minutes later, so capture it at failure time. Runs
+    on a thread because pmset/ps take a moment and the main loop must keep
+    pumping SFSpeech callbacks.
+    """
+    log_tail = ""
+    try:
+        with open(LOG_FILE, "rb") as f:
+            f.seek(max(0, os.path.getsize(LOG_FILE) - 6000))
+            log_tail = f.read().decode("utf-8", "replace")
+    except OSError:
+        pass
+    devices, auth = _input_devices(), _auth_states()
+
+    def work():
+        try:
+            os.makedirs(os.path.dirname(DIAG_FILE), exist_ok=True)
+            apps = _run_text(["pgrep", "-lfi", "zoom.us|Microsoft Teams|Google Chrome$|FaceTime|Slack|Webex|OBS"])
+            body = [
+                f"===== {time.strftime('%Y-%m-%d %H:%M:%S')} {reason} =====",
+                summary,
+                f"input devices: {devices}",
+                f"default input: {_default_input_name()}",
+                f"auth: {auth}",
+                f"mic-capable apps running:\n{apps}",
+                "power assertions (coreaudiod 'audio-in' = something is recording):",
+                _run_text(["pmset", "-g", "assertions"]),
+                "last log lines:",
+                "\n".join(log_tail.splitlines()[-40:]),
+                "",
+            ]
+            with open(DIAG_FILE, "a") as f:
+                f.write("\n".join(body) + "\n")
+            logger.info(f"[diag] snapshot written to {DIAG_FILE}")
+        except Exception as exc:
+            logger.warning(f"[diag] could not write snapshot: {exc!r}")
+
+    threading.Thread(target=work, daemon=True).start()
+
+
 def _pump_run_loop(seconds: float) -> None:
     """Run the main CFRunLoop so SFSpeech callbacks are delivered."""
     try:
@@ -158,7 +271,7 @@ def _pump_run_loop(seconds: float) -> None:
 
 def validate_config() -> None:
     """Validate all config values at startup. Exit with clear error on invalid values."""
-    errors = []
+    errors = list(_ENV_ERRORS)
 
     if ENGINE not in VALID_ENGINES:
         errors.append(f"ENGINE='{ENGINE}' invalid. Valid: {sorted(VALID_ENGINES)}")
@@ -191,14 +304,31 @@ def validate_config() -> None:
         for err in errors:
             logger.error(f"Config error: {err}")
             print(f"Config error: {err}", file=sys.stderr)
+        send_notification(f"❌ Config error: {errors[0]}" + (f" (+{len(errors) - 1} more)" if len(errors) > 1 else ""))
+        time.sleep(0.3)  # let the notifier process start before we exit
         sys.exit(1)
 
     logger.info("Config validation passed")
 
-def send_notification(message: str) -> None:
+def set_pill_alive(alive: bool) -> None:
+    global _pill_alive
+    _pill_alive = alive
+
+
+def _notification_allowed(error: bool) -> bool:
+    if not ENABLE_NOTIFICATIONS or NOTIFICATIONS == "none":
+        return False
+    if error or NOTIFICATIONS == "all":
+        return True
+    return NOTIFICATIONS == "auto" and not _pill_alive
+
+
+def send_notification(message: str, error: bool = False) -> None:
     """Send desktop notification that replaces previous ones, without
-    blocking the caller on the notifier process."""
-    if not ENABLE_NOTIFICATIONS:
+    blocking the caller on the notifier process. Messages starting with ❌
+    are errors; the pill already shows routine progress, so those banners
+    only appear when it isn't running (see NOTIFICATIONS)."""
+    if not _notification_allowed(error or message.startswith("❌")):
         return
     if IS_MACOS:
         # Text goes in as an argument: interpolating it into the script broke
@@ -298,17 +428,52 @@ def start_looping_sound(sound_file: str):
 # Feature 7: Waybar/Polybar status integration
 # ---------------------------------------------------------------------------
 
+_status: dict = {}
+_status_lock = threading.Lock()
+
+
 def update_status(state: str, **kwargs) -> None:
-    """Write current daemon state to JSON file for waybar/polybar."""
-    data = {"state": state, "timestamp": time.time()}
-    data.update(kwargs)
-    try:
-        tmp_path = STATUS_FILE + ".tmp"
-        with open(tmp_path, "w") as f:
-            json.dump(data, f)
-        os.replace(tmp_path, STATUS_FILE)
-    except OSError as e:
-        logger.debug(f"Failed to write status file: {e}")
+    """Write daemon state to the JSON status file read by the overlay and
+    waybar/polybar.
+
+    Fields: state (loading|recording|processing|transcribing|idle|error),
+    timestamp (changes every write), and optional outcome (done|sent|copied|
+    empty|no_signal|error), message, warning, live_text, level (0-1), input,
+    started_at, last_text. A write replaces the previous one, except while
+    recording, where partial updates keep the other fields. Results always end
+    in idle or error so readers that only know those two keep working.
+    """
+    global _status
+    with _status_lock:
+        base = _status if (state == "recording" and _status.get("state") == "recording") else {}
+        merged = {**base, "state": state, "timestamp": time.time(), **kwargs}
+        _status = {k: v for k, v in merged.items() if v is not None}
+        try:
+            tmp_path = STATUS_FILE + ".tmp"
+            with open(tmp_path, "w") as f:
+                json.dump(_status, f)
+            os.replace(tmp_path, STATUS_FILE)
+        except OSError as e:
+            logger.debug(f"Failed to write status file: {e}")
+
+
+_SUCCESS_OUTCOMES = ("done", "sent", "copied")
+
+
+def finish(outcome: str, message: str, quiet: bool = False, notify: Optional[str] = None, **extra) -> None:
+    """The one exit for every dictation result: pill state, sound and banner.
+
+    Results end in idle (done/sent/copied/empty) or error (no_signal/error).
+    `quiet` is for accidental taps: back to idle with no message, sound or banner.
+    """
+    if quiet:
+        update_status("idle")
+        return
+    ok = outcome in _SUCCESS_OUTCOMES
+    update_status("idle" if outcome in _SUCCESS_OUTCOMES + ("empty",) else "error",
+                  outcome=outcome, message=message, **extra)
+    play_sound(SOUND_PASTE if ok else SOUND_ERROR)
+    send_notification(notify if notify is not None else message, error=not ok and outcome != "empty")
 
 
 def cleanup_status() -> None:
@@ -637,8 +802,7 @@ def vad_trim_audio(audio_path: str, stream=None) -> Optional[str]:
 
         if not speech_timestamps_:
             logger.info("VAD: no speech detected, skipping transcription")
-            send_notification("No speech detected")
-            update_status("idle")
+            finish("empty", "No speech detected")
             return None
 
         # Trim with 0.3s padding to preserve trailing consonants/words
@@ -1013,8 +1177,9 @@ def apply_spoken_punctuation(text: str) -> str:
 # Feature 6: Word replacement dictionary
 # ---------------------------------------------------------------------------
 
-def load_replacements() -> list:
-    """Load word replacement dictionary from JSON file."""
+def load_replacements() -> Optional[list]:
+    """Load word replacement dictionary from JSON file. None means the file is
+    unreadable or malformed (callers keep what they had); a missing file is []."""
     try:
         with open(REPLACEMENTS_FILE, "r") as f:
             data = json.load(f)
@@ -1023,11 +1188,11 @@ def load_replacements() -> list:
         return []
     except (json.JSONDecodeError, OSError) as e:
         logger.warning("Failed to load replacements file %s: %s", REPLACEMENTS_FILE, e)
-        return []
+        return None
 
     if not isinstance(data, dict):
         logger.warning("Replacements file must contain a JSON object, got %s", type(data).__name__)
-        return []
+        return None
 
     result = []
     for word, replacement in data.items():
@@ -1044,11 +1209,27 @@ def load_replacements() -> list:
     return result
 
 
-_WORD_REPLACEMENTS = load_replacements()
+def _mtime(path: str) -> float:
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return 0.0
+
+
+_WORD_REPLACEMENTS = load_replacements() or []
+_replacements_mtime = _mtime(REPLACEMENTS_FILE)
 
 
 def apply_word_replacements(text: str) -> str:
-    """Apply user-defined word replacements from replacements.json."""
+    """Apply user-defined word replacements from replacements.json, picking up
+    edits without a restart (the daemon can stay up for hours)."""
+    global _WORD_REPLACEMENTS, _replacements_mtime
+    mtime = _mtime(REPLACEMENTS_FILE)
+    if mtime != _replacements_mtime:
+        _replacements_mtime = mtime
+        loaded = load_replacements()
+        if loaded is not None:  # a half-saved file keeps the previous list
+            _WORD_REPLACEMENTS = loaded
     for pattern, replacement in _WORD_REPLACEMENTS:
         # Callable so backslashes in the replacement are literal, not group refs.
         text = pattern.sub(lambda _m, r=replacement: r, text)
@@ -1133,8 +1314,18 @@ def _log_x_exhaustion_hint(stderr: str) -> None:
         )
 
 
+def _post_event_access() -> Optional[bool]:
+    """Whether macOS lets this process post key events (None: can't tell)."""
+    try:
+        from Quartz import CGPreflightPostEventAccess
+        return bool(CGPreflightPostEventAccess())
+    except Exception:
+        return None
+
+
 def _copy_to_clipboard(text: str, primary: bool = False) -> bool:
-    """Copy text to the system clipboard. Returns True on success.
+    """Copy text to the system clipboard. False if nothing was copied, so the
+    caller never pastes whatever was on the clipboard before.
 
     primary=True targets the Wayland PRIMARY selection instead (what VTE pastes on Shift+Insert).
     """
@@ -1307,6 +1498,8 @@ def _execute_paste(method: str, text: str) -> bool:
         try:
             from Quartz import (CGEventCreateKeyboardEvent, CGEventSetFlags,
                                 CGEventPost, kCGEventFlagMaskCommand, kCGHIDEventTap)
+            if _post_event_access() is False:
+                logger.warning("macOS reports no permission to post key events (Accessibility); paste may not land")
             # Cmd+V: keycode 9 = V. CGEvent ignores physical modifiers (e.g. Shift)
             ev = CGEventCreateKeyboardEvent(None, 9, True)
             CGEventSetFlags(ev, kCGEventFlagMaskCommand)
@@ -1396,6 +1589,13 @@ class AudioRecorderDaemon:
         self._sfs_task = None
         self._sfs_recognizer = None
         self._sfs_handler = None
+        self._mic_device = "unknown input"
+        self._stopping = False             # stop pressed; pill shows Processing
+        self._start_error: Optional[str] = None
+        self._level_enabled = False
+        self._level_peak = 0.0             # peak since the last publish
+        self._next_publish = 0.0
+        self.empty_message = "No speech detected"
         self._reset_sfs_state()
 
     def _reset_sfs_state(self) -> None:
@@ -1405,17 +1605,74 @@ class AudioRecorderDaemon:
         self._sfs_segments: list = []      # finalized per-segment texts
         self._sfs_current_partial: str = ""
         self.live_text: str = ""
+        self._mic_buffers = 0
+        self._mic_peak = 0.0
+        self._mic_t0 = 0.0                 # monotonic time the engine started
+        self._mic_first_buf: Optional[float] = None   # s from start to first buffer
+        self._mic_sec_peaks: list = []     # peak per second of recording
+        self._first_result: Optional[float] = None    # s to first recognizer callback
+        self._sfs_errors = 0
+        self._engine_events: list = []     # config changes seen while recording
+        self._mic_changed = False
+        self.silent_input: Optional[str] = None  # device name when the mic delivered no signal
 
     def start_recording(self) -> bool:
-        """Start recording. Returns True on success."""
+        """Start recording. Returns True on success; a failure shows in the pill."""
         if self.is_recording:
             logger.warning("Already recording, ignoring start request")
             return False
+        self._stopping = False
+        self._level_enabled = False
+        self._start_error = None
+        refresh_vocabulary()
         if IS_MACOS:
-            if ENGINE == "apple-streaming":
-                return self._start_recording_apple_streaming()
-            return self._start_recording_macos()
-        return self._start_recording_linux()
+            self._mic_device = _default_input_name()
+            ok = (self._start_recording_apple_streaming() if ENGINE == "apple-streaming"
+                  else self._start_recording_macos())
+        else:
+            ok = self._start_recording_linux()
+        if not ok:
+            finish("error", self._start_error or "Recording failed to start")
+        return ok
+
+    def _publish(self) -> None:
+        """Write the recording snapshot (text, input, level, warning). Only the
+        main thread calls this: the audio tap and config observer just set
+        attributes, so the status file has a single writer."""
+        now = time.monotonic()
+        self._next_publish = now + 0.2
+        state = "processing" if (self._stopping or not self.is_recording) else "recording"
+        fields = {"live_text": self.live_text, "started_at": self.recording_start_time}
+        if self._mic_device != "unknown input":
+            fields["input"] = self._mic_device
+        if state == "recording" and self._level_enabled:
+            peak, self._level_peak = self._level_peak, 0.0
+            fields["level"] = round(max(0.0, min(1.0, (20 * math.log10(peak) + 60) / 60)), 2) if peak > 0 else 0.0
+            fields["warning"] = self._warning(now)
+        update_status(state, **fields)
+
+    def _warning(self, now: float) -> Optional[str]:
+        """What is wrong with the input right now, or None. Visual only: a
+        sound here would false-alarm on a healthy but quiet start."""
+        if self._mic_changed:
+            return "Mic changed, stop and retry"
+        elapsed = now - self._mic_t0
+        if elapsed < 1.5:
+            return None
+        if self._mic_buffers == 0:
+            return f"No audio from {self._mic_device}"
+        if self._mic_peak < MIC_SILENCE_PEAK:
+            return f"{self._mic_device} is silent, muted?"
+        # Healthy recordings got their first callback up to ~2.75 s in.
+        if self._first_result is None and elapsed > 4 and self._mic_peak > 0.02:
+            return "Hearing you, no words yet"
+        return None
+
+    def tick(self) -> None:
+        """Called by the main loop; keeps the level meter and warnings live."""
+        if self._level_enabled and self.is_recording and not self._stopping \
+                and time.monotonic() >= self._next_publish:
+            self._publish()
 
     def _start_recording_macos(self) -> bool:
         """Record audio via AVAudioRecorder (native macOS; sidesteps
@@ -1452,17 +1709,17 @@ class AudioRecorderDaemon:
         recorder, err = AVAudioRecorder.alloc().initWithURL_settings_error_(url, settings, None)
         if recorder is None:
             logger.error(f"AVAudioRecorder init failed: {err}")
-            send_notification("❌ Recording init failed")
+            self._start_error = "Recording init failed"
             self._cleanup_temp_files()
             return False
         if not recorder.prepareToRecord():
             logger.error("AVAudioRecorder prepareToRecord returned False (mic permission?)")
-            send_notification("❌ Mic permission needed for skhd in System Settings")
+            self._start_error = "Mic permission needed for skhd in System Settings"
             self._cleanup_temp_files()
             return False
         if not recorder.record():
             logger.error("AVAudioRecorder record returned False")
-            send_notification("❌ Recording failed to start")
+            self._start_error = "Recording failed to start"
             self._cleanup_temp_files()
             return False
 
@@ -1472,7 +1729,7 @@ class AudioRecorderDaemon:
         logger.info("Recording started (AVAudioRecorder)")
         play_sound(SOUND_START)
         send_notification("🎤 Recording...")
-        update_status("recording")
+        self._publish()
         return True
 
     def _start_recording_linux(self) -> bool:
@@ -1506,12 +1763,12 @@ class AudioRecorderDaemon:
                 return False
         except FileNotFoundError:
             logger.error("parecord not found. Install pulseaudio-utils.")
-            send_notification("parecord not found")
+            self._start_error = "parecord not found"
             self._cleanup_temp_files()
             return False
         except Exception as e:
             logger.error(f"Failed to start parecord: {e}")
-            send_notification(f"Recording failed: {str(e)[:30]}")
+            self._start_error = f"Recording failed: {str(e)[:30]}"
             self._cleanup_temp_files()
             return False
 
@@ -1528,7 +1785,7 @@ class AudioRecorderDaemon:
                 logger.warning(f"VAD stream not started: {e}")
         play_sound(SOUND_START)
         send_notification("Recording...")
-        update_status("recording")
+        self._publish()
         return True
 
     def _start_recording_apple_streaming(self) -> bool:
@@ -1551,7 +1808,7 @@ class AudioRecorderDaemon:
             from AVFoundation import AVAudioEngine
         except ImportError as exc:
             logger.error(f"Apple Speech framework unavailable: {exc}")
-            send_notification("❌ pyobjc-framework-Speech not installed")
+            self._start_error = "pyobjc-framework-Speech not installed"
             return False
 
         status = SFSpeechRecognizer.authorizationStatus()
@@ -1576,22 +1833,23 @@ class AudioRecorderDaemon:
             status = got[0]
             if status != SFSpeechRecognizerAuthorizationStatusAuthorized:
                 logger.error(f"Speech Recognition not authorized after prompt (status={status})")
-                send_notification("❌ Speech Recognition permission required — try again")
+                self._start_error = "Speech Recognition permission required, try again"
                 return False
             logger.info("Speech Recognition granted")
         elif status == SFSpeechRecognizerAuthorizationStatusDenied:
             logger.error("Speech Recognition denied by user")
-            send_notification("❌ Enable Speech Recognition in System Settings > Privacy")
+            self._start_error = "Enable Speech Recognition in System Settings > Privacy"
             return False
         elif status == SFSpeechRecognizerAuthorizationStatusRestricted:
             logger.error("Speech Recognition restricted (parental controls / MDM)")
-            send_notification("❌ Speech Recognition restricted on this Mac")
+            self._start_error = "Speech Recognition restricted on this Mac"
             return False
 
         recog = SFSpeechRecognizer.alloc().init()
         if recog is None or not recog.isAvailable():
             logger.error("SFSpeechRecognizer unavailable (Dictation enabled in System Settings?)")
-            send_notification("❌ Enable Dictation in System Settings → Keyboard")
+            write_diag("recognizer unavailable", f"recog={recog!r}")
+            self._start_error = "Enable Dictation in System Settings > Keyboard"
             return False
 
         self._reset_sfs_state()
@@ -1620,6 +1878,7 @@ class AudioRecorderDaemon:
         engine = AVAudioEngine.alloc().init()
         inp = engine.inputNode()
         fmt = inp.outputFormatForBus_(0)
+        self._mic_device = _default_input_name()
 
         # Tap routes audio to whichever request is current at fire time,
         # so it keeps working after we swap requests on segment boundaries.
@@ -1627,22 +1886,68 @@ class AudioRecorderDaemon:
             r = self._sfs_request
             if r is not None and not self._sfs_stopped:
                 r.appendAudioPCMBuffer_(buf)
+            # Peak level tells "mic delivered silence" apart from "Apple heard
+            # audio but no words" when a recording comes back empty.
+            try:
+                self._mic_buffers += 1
+                now = time.monotonic() - self._mic_t0
+                if self._mic_first_buf is None:
+                    self._mic_first_buf = now
+                n = buf.frameLength()
+                if n:
+                    peak = max(map(abs, buf.floatChannelData()[0][:n]))
+                    if peak > self._mic_peak:
+                        self._mic_peak = peak
+                    if peak > self._level_peak:
+                        self._level_peak = peak
+                    sec = int(now)
+                    while len(self._mic_sec_peaks) <= sec:
+                        self._mic_sec_peaks.append(0.0)
+                    self._mic_sec_peaks[sec] = max(self._mic_sec_peaks[sec], peak)
+            except Exception:
+                pass
 
         inp.installTapOnBus_bufferSize_format_block_(0, 1024, fmt, tap)
+
+        # A device change (headset connect, call ending, USB hiccup) stops the
+        # engine silently; the tap then delivers nothing. Log it when it happens.
+        def on_config_change(note):
+            ev = f"+{time.monotonic() - self._mic_t0:.1f}s engine running={engine.isRunning()} input={_default_input_name()}"
+            self._engine_events.append(ev)
+            self._mic_changed = True
+            logger.warning(f"[engine] configuration change: {ev}")
+
+        try:
+            from Foundation import NSNotificationCenter
+            self._engine_observer = NSNotificationCenter.defaultCenter().addObserverForName_object_queue_usingBlock_(
+                "AVAudioEngineConfigurationChangeNotification", engine, None, on_config_change)
+        except Exception as exc:
+            self._engine_observer = None
+            logger.warning(f"[engine] could not observe config changes: {exc!r}")
+
+        self._mic_t0 = time.monotonic()
         ok, err = engine.startAndReturnError_(None)
         if not ok:
             logger.error(f"AVAudioEngine start failed: {err}")
+            write_diag("engine start failed", f"error: {err}")
+            # Block the cancelled task's error callback from chaining a new task.
+            self._sfs_stopped = True
+            self._remove_engine_observer()
+            inp.removeTapOnBus_(0)
             self._sfs_task.cancel()
             self._sfs_task = None
+            self._start_error = "Microphone failed to start"
             return False
 
         self._av_engine = engine
         self.is_recording = True
         self.recording_start_time = time.time()
-        logger.info("Recording started (Apple streaming)")
+        logger.info(f"Recording started (Apple streaming, input: {self._mic_device}, "
+                    f"{fmt.sampleRate():.0f} Hz, {fmt.channelCount()} ch)")
         play_sound(SOUND_START)
         send_notification("🎤 Streaming...")
-        update_status("recording", live_text="")
+        self._level_enabled = True
+        self._publish()
         return True
 
     def _sfs_handle(self, result, err) -> None:
@@ -1676,7 +1981,10 @@ class AudioRecorderDaemon:
         """
         if self._sfs_stopped:
             return
+        if self._first_result is None and self._mic_t0:
+            self._first_result = time.monotonic() - self._mic_t0
         if err is not None:
+            self._sfs_errors += 1
             msg = str(err)
             # 1110 = "No speech detected" — expected when there's a long
             # silence. Log at info so it's findable but not alarming.
@@ -1749,7 +2057,7 @@ class AudioRecorderDaemon:
             self._sfs_task_done = True
             full = " ".join(self._sfs_segments).strip()
             self.live_text = full
-            update_status("recording", live_text=full)
+            self._publish()
             self._start_next_sfs_segment()
             return
 
@@ -1757,7 +2065,7 @@ class AudioRecorderDaemon:
         self._sfs_current_partial = text
         full = (" ".join(self._sfs_segments) + " " + text).strip()
         self.live_text = full
-        update_status("recording", live_text=full)
+        self._publish()
 
     def _start_next_sfs_segment(self) -> None:
         """Start a fresh SFSpeech request+task after the previous one
@@ -1785,6 +2093,13 @@ class AudioRecorderDaemon:
         self._sfs_task = self._sfs_recognizer.recognitionTaskWithRequest_resultHandler_(
             req, self._sfs_handler)
 
+    def _remove_engine_observer(self) -> None:
+        obs = getattr(self, "_engine_observer", None)
+        if obs is not None:
+            from Foundation import NSNotificationCenter
+            NSNotificationCenter.defaultCenter().removeObserver_(obs)
+            self._engine_observer = None
+
     def _stop_recording_apple_streaming(self) -> Optional[str]:
         """Finalize the streaming recognition and return the text.
 
@@ -1804,8 +2119,11 @@ class AudioRecorderDaemon:
         # and the tail audio lands in a live request.
         _pump_run_loop(min(TRAILING_SPEECH_DELAY, 0.3))
 
+        engine_running = None
         if self._av_engine is not None:
             try:
+                engine_running = bool(self._av_engine.isRunning())
+                self._remove_engine_observer()
                 self._av_engine.stop()
                 self._av_engine.inputNode().removeTapOnBus_(0)
             except Exception as exc:
@@ -1837,6 +2155,29 @@ class AudioRecorderDaemon:
         if self._sfs_current_partial and (not pieces or pieces[-1] != self._sfs_current_partial):
             pieces.append(self._sfs_current_partial)
         text = " ".join(pieces).strip()
+
+        peak = self._mic_peak
+        dbfs = 20 * math.log10(peak) if peak > 0 else float("-inf")
+        secs = " ".join(f"{20 * math.log10(p):.0f}" if p > 0 else "-inf" for p in self._mic_sec_peaks)
+        duration = time.time() - (self.recording_start_time or time.time())
+        fmt_s = lambda v: "never" if v is None else f"{v:.2f}s"
+        summary = (f"input={self._mic_device!r} dur={duration:.1f}s buffers={self._mic_buffers} "
+                   f"peak={dbfs:.0f}dBFS first_buffer={fmt_s(self._mic_first_buf)} "
+                   f"first_recognizer_callback={fmt_s(self._first_result)} engine_running_at_stop={engine_running} "
+                   f"recognizer_errors={self._sfs_errors} segments={len(self._sfs_segments)} "
+                   f"chars={len(text)} config_changes={self._engine_events or 0}")
+        logger.info(f"[sfs] summary: {summary}")
+        logger.info(f"[sfs] peak dBFS per second: {secs or '(no audio)'}")
+        self.silent_input = None
+        if not text and peak < MIC_SILENCE_PEAK:
+            self.silent_input = self._mic_device
+            logger.warning(f"[sfs] no signal from input {self._mic_device!r}; "
+                           "mic muted, unplugged, or held by another app?")
+        self.empty_message = (f"Heard sound, no words (peak {dbfs:.0f} dB)"
+                              if not text and peak >= MIC_SILENCE_PEAK else "No speech detected")
+        if not text and duration >= 0.5:
+            write_diag("empty recording" + (" (no mic signal)" if self.silent_input else " (mic had signal)"),
+                       summary + f"\npeak dBFS per second: {secs or '(no audio)'}")
 
         # Cleanup
         if self._sfs_task is not None:
@@ -2246,13 +2587,13 @@ class TranscriptionPipeline:
         except ValueError as e:
             # Empty audio or no detectable language
             logger.warning(f"ValueError during transcription: {e}")
-            send_notification("No speech detected (empty audio)")
-            update_status("idle")
+            finish("empty", "No speech detected")
             return ""
         except Exception as e:
             logger.error(f"Transcription error: {e}", exc_info=True)
-            alert_failure(f"Transcription error: {str(e)[:120]}", audio_path)
-            update_status("error", error=str(e)[:100])
+            msg = f"Transcription error: {str(e)[:120]}"
+            alert_failure(msg, audio_path)
+            update_status("error", outcome="error", message=msg[:70], error=str(e)[:100])
             return ""
 
         return self.post_transcribe(raw_text)
@@ -2271,7 +2612,8 @@ class TranscriptionPipeline:
                 self._cpu_model = onnx_asr.load_model(PARAKEET_MODEL, providers=["CPUExecutionProvider"])
         return self._cpu_model
 
-    def post_transcribe(self, raw_text: str) -> str:
+    def post_transcribe(self, raw_text: str, quiet_empty: bool = False,
+                        empty_message: str = "No speech detected") -> str:
         """Everything that happens after we have transcribed text:
         empty-check, spoken-punctuation, GPT polish, word replacements,
         clipboard, auto-paste, shift-to-submit. Called by process() after
@@ -2279,8 +2621,7 @@ class TranscriptionPipeline:
         streaming engines that produce text without a WAV file."""
         if not raw_text or not raw_text.strip():
             logger.warning("Transcription returned empty text")
-            send_notification("No speech detected")
-            update_status("idle")
+            finish("empty", empty_message, quiet=quiet_empty)
             return ""
 
         # Spoken punctuation conversion (before polishing so GPT gets cleaner input)
@@ -2321,10 +2662,11 @@ class TranscriptionPipeline:
 
         # Copy to clipboard
         logger.info("Copying to clipboard...")
-        if _copy_to_clipboard(output_text):
-            logger.info("Copied to clipboard")
-        else:
-            logger.warning("Clipboard copy failed — text may not be available to paste")
+        if not _copy_to_clipboard(output_text):
+            logger.warning("Clipboard copy failed, nothing pasted")
+            finish("error", "Copy failed, nothing pasted", last_text=final_text[:100])
+            return final_text
+        logger.info("Copied to clipboard")
 
         # Auto-paste if enabled
         if AUTO_PASTE:
@@ -2333,11 +2675,14 @@ class TranscriptionPipeline:
             submit_after_paste = finish_shift_watch() or is_shift_held()
             success, method_used = paste_text(output_text)
 
+            # A failed paste must not press Enter: the field may hold a half-written message.
             if not success:
-                send_notification("Paste failed (text copied to clipboard)")
+                finish("error", "Paste failed. The text is on the clipboard", last_text=final_text[:100])
+                return final_text
 
             # If Shift is held during paste, press Enter to submit
-            if submit_after_paste or (not IS_MACOS and is_shift_held()):
+            submitted = submit_after_paste or (not IS_MACOS and is_shift_held())
+            if submitted:
                 logger.info("Shift-to-submit: pressing Enter")
                 # Wait for the app to take the paste. On Wayland the app fetches the selection
                 # asynchronously, so an Enter sent at once could land before the text. 0.6s was
@@ -2380,20 +2725,19 @@ class TranscriptionPipeline:
                                 'Alt_L', 'Alt_R', 'Super_L', 'Super_R'],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-            play_sound(SOUND_PASTE)
-            send_notification(f"Pasted: {_preview(final_text)}")
-
             # Restore clipboard (only for direct-type methods that don't need clipboard)
             if saved_clipboard is not None and method_used in ("xdotool-type", "wtype"):
                 time.sleep(0.1)
                 restore_clipboard(saved_clipboard)
+            finish("sent" if submitted else "done", "Pasted and sent" if submitted else "Pasted",
+                   notify=f"Pasted: {_preview(final_text)}", last_text=final_text[:100])
         else:
             logger.info("Auto-paste disabled")
-            play_sound(SOUND_PASTE)
-            send_notification(f"Copied: {_preview(final_text)}")
+            paste_key = "Cmd+V" if IS_MACOS else "Ctrl+V"
+            finish("copied", f"Copied, press {paste_key}", notify=f"Copied: {_preview(final_text)}",
+                   last_text=final_text[:100])
 
         logger.info("Processing complete")
-        update_status("idle", last_text=final_text[:100])
         return final_text
 
 
@@ -2449,13 +2793,19 @@ class TranscriptionDaemon:
         if not self.recorder.is_recording:
             # Stale state file (e.g. a failed start); nothing to transcribe.
             logger.warning("Stop requested while not recording; ignoring")
-            update_status("idle")
+            if _status.get("state") != "error":  # keep a start failure visible
+                update_status("idle")
             return
+        # Acknowledge the press now: stopping takes up to a second and the
+        # pill would otherwise keep showing Recording.
+        quiet = time.time() - (self.recorder.recording_start_time or time.time()) < 0.5
+        self.recorder._stopping = True
+        self.recorder._publish()
         try:
             result = self.recorder.stop_recording()
         except Exception as exc:
             logger.error(f"stop_recording crashed: {exc!r}", exc_info=True)
-            update_status("idle")   # don't leave the overlay stuck
+            finish("error", "Recording stop failed, see log")
             return
 
         if ENGINE == "apple-streaming":
@@ -2465,25 +2815,30 @@ class TranscriptionDaemon:
             # earlier early-return on falsy result was the reason the
             # pill would get stuck on "Recording" when Apple heard
             # nothing.
+            if self.recorder.silent_input is not None:
+                finish("no_signal", f"No signal from {self.recorder.silent_input}", quiet=quiet)
+                logger.info("Processing complete (streaming)")
+                return
             try:
-                self.pipeline.post_transcribe(result or "")
+                self.pipeline.post_transcribe(result or "", quiet_empty=quiet,
+                                              empty_message=self.recorder.empty_message)
             except Exception as exc:
                 logger.error(f"post_transcribe crashed: {exc!r}", exc_info=True)
-                update_status("idle")
+                finish("error", "Transcription failed, see log")
             logger.info("Processing complete (streaming)")
             return
 
         # Batch engines: result is a WAV path, empty means nothing to do.
         if not result:
             self.recorder._cleanup_temp_files()  # e.g. an empty recording
-            update_status("idle")
+            finish("empty", "No speech detected", quiet=quiet)
             return
         logger.info("Processing audio synchronously...")
         try:
             self._process_audio(result)
         except Exception as exc:
             logger.error(f"_process_audio crashed: {exc!r}", exc_info=True)
-            update_status("idle")
+            finish("error", "Transcription failed, see log")
         logger.info("Processing complete")
 
     def is_idle_timeout_exceeded(self) -> bool:
@@ -2560,6 +2915,12 @@ class SignalWaker:
             self._drain()
 
 
+def is_replayed_press(sig, pending, recording: bool) -> bool:
+    """A start already followed by a queued stop, while idle, is a replayed or
+    double press (seen 6-8 ms apart), never intent: it would only record nothing."""
+    return sig == signal.SIGUSR2 and not recording and bool(pending) and pending[0] == signal.SIGUSR1
+
+
 def acquire_daemon_lock(lock_file: str) -> Optional[int]:
     """
     Try to acquire exclusive lock on daemon file.
@@ -2605,6 +2966,12 @@ def main():
     """Run daemon in toggle mode (for hotkey integration)."""
     logger.info("=== Daemon started ===")
     logger.info(f"PID: {os.getpid()}")
+    os_ver = f"macOS {platform.mac_ver()[0]}" if IS_MACOS else platform.platform()
+    logger.info(f"Build: {_run_text(['git', '-C', os.path.dirname(os.path.abspath(__file__)), 'log', '-1', '--format=%h %s'])}"
+                f" | python {platform.python_version()} | {os_ver}")
+    if IS_MACOS:
+        logger.info(f"Audio: default input {_default_input_name()!r}, inputs {_input_devices()}, "
+                    f"{_auth_states()}, post_events={_post_event_access()}")
     logger.info(f"Config: ENGINE={ENGINE}, ENABLE_POLISHING={ENABLE_POLISHING}, AUTO_PASTE={AUTO_PASTE}, MODEL={WHISPER_MODEL}")
 
     validate_config()
@@ -2723,14 +3090,20 @@ def main():
     # failure still kills the overlay and releases the lock and state file.
     try:
         overlay_proc, overlay_started = spawn_overlay(), time.monotonic()
+        set_pill_alive(overlay_proc is not None)
 
         # Create state file immediately so extra presses during load send STOP (not START)
         Path(state_file).touch()
 
         # apple-streaming has no model to load, so its chime would be a ~50ms blip.
         stop_chime = start_looping_sound(SOUND_LOADING) if ENGINE != "apple-streaming" else (lambda: None)
-        send_notification(f"Loading {ENGINE} model…")
-        logger.info(f"Loading {ENGINE} model... (this may take a few seconds on first start)")
+        if ENGINE == "apple-streaming":
+            update_status("loading", message="Starting")
+            logger.info("Starting apple-streaming engine (no model to load)")
+        else:
+            update_status("loading", message=f"Loading {ENGINE.capitalize()}")
+            send_notification(f"Loading {ENGINE} model…")
+            logger.info(f"Loading {ENGINE} model... (this may take a few seconds on first start)")
         try:
             daemon = TranscriptionDaemon()
         finally:
@@ -2765,6 +3138,10 @@ def main():
             waker.drain()
             while waker.received and not shutdown_event.is_set():
                 sig = waker.received.popleft()
+                if is_replayed_press(sig, waker.received, daemon.recorder.is_recording):
+                    waker.received.popleft()
+                    logger.warning("Dropped a start+stop pair queued in the same pass (replayed press)")
+                    continue
                 if sig == signal.SIGUSR2:
                     logger.info("Received start recording signal")
                     start_recording()
@@ -2794,7 +3171,7 @@ def main():
                     and daemon.recorder.recording_start_time
                     and time.time() - daemon.recorder.recording_start_time >= MAX_RECORDING_SECONDS):
                 logger.info(f"Max recording duration reached ({MAX_RECORDING_SECONDS}s), auto-stopping")
-                send_notification(f"Recording auto-stopped ({MAX_RECORDING_SECONDS}s limit)")
+                send_notification(f"Recording auto-stopped ({MAX_RECORDING_SECONDS}s limit)", error=True)
                 try:
                     os.unlink(state_file)
                 except OSError:
@@ -2811,15 +3188,17 @@ def main():
                     overlay_proc, overlay_started = spawn_overlay(), time.monotonic()
                 else:
                     logger.error("Status overlay keeps crashing on launch; not respawning")
+                set_pill_alive(overlay_proc is not None)
 
             # Check for idle timeout
             if not daemon.recorder.is_recording and daemon.is_idle_timeout_exceeded():
                 logger.info(f"Idle timeout exceeded ({daemon.idle_timeout}s), shutting down daemon")
                 break
 
-            # Returns early on any signal; the timeout only paces the
-            # max-duration, overlay and idle checks above.
-            waker.wait(0.5)
+            # Returns early on any signal; the timeout paces the max-duration,
+            # overlay and idle checks above, and the level meter while recording.
+            daemon.recorder.tick()
+            waker.wait(0.2 if daemon.recorder.is_recording else 0.5)
 
         logger.info("Daemon loop exiting")
 

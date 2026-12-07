@@ -96,6 +96,12 @@ fi
 echo ""
 
 # --- Create virtual environment ---
+# A fresh Mac's /usr/bin/python3 is 3.9, too old for the pyobjc bridges.
+if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+    echo "❌ Python 3.10+ required (found: $(python3 --version 2>&1))."
+    [ "$OS_TYPE" = "Darwin" ] && echo "   Install one with: brew install python"
+    exit 1
+fi
 echo "Setting up Python environment..."
 if [ ! -d "$VENV_DIR" ]; then
     python3 -m venv "$VENV_DIR"
@@ -110,8 +116,10 @@ echo "  2) faster-whisper (traditional, configurable model sizes)"
 if [ "$OS_TYPE" = "Darwin" ]; then
     echo "  3) Apple on-device streaming (live transcript, no model download)"
 fi
-read -p "Choice [1]: " ENGINE_CHOICE
-ENGINE_CHOICE="${ENGINE_CHOICE:-1}"
+# On a Mac the Apple engine needs no download and shows the live transcript.
+DEFAULT_CHOICE=1; [ "$OS_TYPE" = "Darwin" ] && DEFAULT_CHOICE=3
+read -p "Choice [$DEFAULT_CHOICE]: " ENGINE_CHOICE
+ENGINE_CHOICE="${ENGINE_CHOICE:-$DEFAULT_CHOICE}"
 
 if [ "$ENGINE_CHOICE" = "2" ]; then
     ENGINE="whisper"
@@ -149,6 +157,9 @@ if [ ! -f "$PROJECT_DIR/.env" ]; then
 else
     echo ".env already exists, skipping"
 fi
+
+# Personal word replacements live in a git-ignored file so updates never conflict with them.
+[ -f "$PROJECT_DIR/replacements.json" ] || cp "$PROJECT_DIR/replacements.example.json" "$PROJECT_DIR/replacements.json"
 
 # --- GPU detection ---
 # (faster-whisper's ctranslate2 has no Apple GPU backend; macOS stays on CPU.)
@@ -191,6 +202,12 @@ echo "Installation complete!"
 echo ""
 echo "Usage: Press your hotkey, speak, press again. Text appears where your cursor is."
 echo ""
+if [ "$OS_TYPE" = "Darwin" ]; then
+    echo "One-time macOS setup (System Settings > Privacy & Security): grant skhd"
+    echo "Accessibility, Microphone and Speech Recognition. Turn on Dictation under"
+    echo "Keyboard. The first press after granting may need a second try."
+    echo ""
+fi
 echo "Config: $PROJECT_DIR/.env"
 if [ "$OS_TYPE" = "Darwin" ]; then
     echo "Logs:   \$TMPDIR/whisper-hotkey.log"

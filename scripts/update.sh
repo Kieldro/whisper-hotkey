@@ -38,21 +38,43 @@ if ! git merge-base --is-ancestor "$old" "$new"; then
 fi
 git merge -q --ff-only "$new" || exit 1
 
-# Import the new daemon before restarting onto it: a missing dependency would
-# otherwise leave the hotkey dead until someone notices. Scratch runtime dir so
-# the import doesn't touch the live daemon's log and status files.
+# Import the new daemon and the platform's status pill before restarting onto
+# them: a missing dependency would otherwise leave the hotkey dead (daemon) or
+# crash the pill three times and leave it gone for good (pill). Scratch runtime
+# dir so the imports don't touch the live daemon's log and status files.
 py="$REPO_DIR/venv/bin/python"; [ -x "$py" ] || py=python3
+case "$OSTYPE" in
+    darwin*) pill="whisper-status-macos.py"; pill_py="$py" ;;
+    *)       pill="whisper-status.py"; pill_py="$(command -v python3 || echo python3)" ;;  # GTK bindings are system-only
+esac
 scratch=$(mktemp -d "${RUNTIME_DIR%/}/whisper-hotkey-check.XXXXXX") || { git reset -q --keep "$old"; exit 1; }
-if ! TMPDIR="$scratch/" XDG_RUNTIME_DIR="$scratch" "$py" -c '
+check_import() {  # <python> <file>
+    TMPDIR="$scratch/" XDG_RUNTIME_DIR="$scratch" "$1" -c '
 import importlib.util, sys
-spec = importlib.util.spec_from_file_location("daemon_check", sys.argv[1])
+spec = importlib.util.spec_from_file_location("update_check", sys.argv[1])
 spec.loader.exec_module(importlib.util.module_from_spec(spec))
-' "$REPO_DIR/transcribe-daemon.py" >/dev/null 2>"$scratch/err"; then
-    log "${new:0:7} failed to import, rolling back to ${old:0:7}: $(tail -1 "$scratch/err")"
-    git reset -q --keep "$old"
-    rm -rf "$scratch"
-    exit 1
-fi
+' "$2" >/dev/null 2>"$scratch/err"
+}
+for check in "$py:transcribe-daemon.py" "$pill_py:$pill"; do
+    check_py="${check%%:*}"; check_file="${check#*:}"
+    [ -f "$REPO_DIR/$check_file" ] || continue
+    if ! check_import "$check_py" "$REPO_DIR/$check_file"; then
+        log "${new:0:7} ($check_file) failed to import, rolling back to ${old:0:7}: $(tail -1 "$scratch/err")"
+        git reset -q --keep "$old"
+        rm -rf "$scratch"
+        exit 1
+    fi
+done
+# The other platform's pill can't be imported here; at least make sure it parses.
+for other in whisper-status-macos.py whisper-status.py; do
+    [ "$other" = "$pill" ] || [ ! -f "$REPO_DIR/$other" ] && continue
+    if ! "$py" -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$REPO_DIR/$other" 2>"$scratch/err"; then
+        log "${new:0:7} ($other) has a syntax error, rolling back to ${old:0:7}: $(tail -1 "$scratch/err")"
+        git reset -q --keep "$old"
+        rm -rf "$scratch"
+        exit 1
+    fi
+done
 rm -rf "$scratch"
 
 log "updated $branch ${old:0:7}..${new:0:7} ($(git rev-list --count "$old..$new") commits)"

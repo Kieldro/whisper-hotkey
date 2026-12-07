@@ -18,7 +18,7 @@ from pathlib import Path
 DAEMON = os.getenv("DAEMON_PATH", str(Path(__file__).parent / "transcribe-daemon.py"))
 
 
-def child(auto_update):
+def child(auto_update, slow_loop=False):
     spec = importlib.util.spec_from_file_location("transcribe_daemon_update", DAEMON)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -26,6 +26,11 @@ def child(auto_update):
     class FakeRecorder:
         is_recording = False
         recording_start_time = None
+
+        def tick(self):
+            # Slow passes make back-to-back signals queue up in one drain.
+            if slow_loop:
+                time.sleep(0.3)
 
     class FakePipeline:
         def warm_up(self):
@@ -44,6 +49,7 @@ def child(auto_update):
 
         def start_recording(self):
             self.recorder.is_recording = True
+            mod.logger.info("fake: started")
             return True
 
         def stop_and_process(self):
@@ -101,6 +107,32 @@ def run_case(auto_update):
     return exited, text
 
 
+def run_replayed_presses():
+    """A start+stop pair that lands within one loop pass is dropped, not run."""
+    rt = tempfile.mkdtemp(prefix="whisper-hotkey-test-")
+    atexit.register(shutil.rmtree, rt, ignore_errors=True)
+    env = dict(os.environ, TMPDIR=rt + "/", XDG_RUNTIME_DIR=rt)
+    proc = subprocess.Popen([sys.executable, __file__, "child", "False", "slow"], env=env)
+    log = Path(rt, "whisper-hotkey.log")
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not (log.exists() and "Daemon loop started" in log.read_text()):
+        time.sleep(0.05)
+    # The fake auto-starts one recording; finish it so the daemon is idle.
+    time.sleep(0.5)
+    proc.send_signal(signal.SIGUSR1)
+    time.sleep(1.0)
+    for _ in range(3):
+        proc.send_signal(signal.SIGUSR2)
+        proc.send_signal(signal.SIGUSR1)
+        time.sleep(1.0)
+    proc.terminate()
+    proc.wait(timeout=5)
+    text = log.read_text()
+    dropped = text.count("Dropped a start+stop pair")
+    started = text.count("fake: started") - 1  # minus the auto-start
+    assert dropped >= 2 and dropped + started == 3, (dropped, started, text)
+
+
 def main():
     exited, text = run_case(True)
     assert exited, "did not exit after the update once idle"
@@ -110,11 +142,13 @@ def main():
     exited, text = run_case(False)
     assert not exited and "fake: updater spawned" not in text, text
     print("  ok: AUTO_UPDATE=false never checks")
+    run_replayed_presses()
+    print("  ok: replayed start+stop pairs are dropped")
     print("All auto-update tests passed")
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["child"]:
-        child(sys.argv[2] == "True")
+        child(sys.argv[2] == "True", slow_loop=sys.argv[3:4] == ["slow"])
     else:
         main()
