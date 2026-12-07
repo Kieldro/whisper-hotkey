@@ -31,8 +31,12 @@ case "$(ps -p "${DAEMON_PID:-0}" -o args= 2>/dev/null)" in
     *transcribe-daemon.py*)
         if [ -f "$STATE_FILE" ]; then
             # Currently recording → stop
-            wlog "press: state file present -> stop (daemon $DAEMON_PID, state file age $(( $(date +%s) - $(stat -f %m "$STATE_FILE" 2>/dev/null || stat -c %Y "$STATE_FILE") ))s)"
+            # GNU stat first: on Linux `stat -f` prints filesystem info instead of failing,
+            # which broke the arithmetic and skipped the stop (every stop cold-started).
+            mtime=$(stat -c %Y "$STATE_FILE" 2>/dev/null || stat -f %m "$STATE_FILE" 2>/dev/null)
+            case "$mtime" in ''|*[!0-9]*) mtime=$(date +%s) ;; esac
             kill -USR1 "$DAEMON_PID"
+            wlog "press: state file present -> stop (daemon $DAEMON_PID, state file age $(( $(date +%s) - mtime ))s)"
             rm -f "$STATE_FILE"
         else
             # Idle → start recording
