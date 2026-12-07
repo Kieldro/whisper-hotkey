@@ -137,6 +137,7 @@ def _stop_with(mod, events, peak):
     rec._mic_device = "TONOR TC30"
     rec._mic_buffers = 300
     rec._mic_peak = peak
+    rec.recording_start_time = __import__("time").time() - 3  # a real dictation, not a tap
     feed(rec, events)
     rec._sfs_task_done = True  # skip the endAudio wait
     return rec, rec._stop_recording_apple_streaming()

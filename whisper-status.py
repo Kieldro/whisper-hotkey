@@ -24,12 +24,27 @@ AUTO_HIDE_STATES = ("idle", "error")
 
 # State -> (icon, label, css_class)
 STATE_CONFIG = {
+    "loading":      ("\u23f3", "Loading", "loading"),
     "recording":    ("\U0001f534", "REC", "recording"),
     "processing":   ("\u2699\ufe0f", "Processing", "processing"),
     "transcribing": ("\U0001f4dd", "Transcribing", "transcribing"),
     "idle":         ("\u23f8\ufe0f", "Idle", "idle"),
     "error":        ("\u26a0\ufe0f", "Error", "error"),
 }
+
+# Outcome (only with idle/error) -> (icon, label, css_class, hide_ms)
+OUTCOME_CONFIG = {
+    "done":      ("\u2705", "Done", "ok", 1000),
+    "sent":      ("\u2705", "Sent", "ok", 1000),
+    "copied":    ("\U0001f4cb", "Copied", "ok", 1000),
+    "empty":     ("\U0001f507", "No speech", "empty", 3000),
+    "no_signal": ("\U0001f507", "No mic signal", "error", 3000),
+    "error":     ("\u26a0\ufe0f", "Error", "error", 3000),
+}
+
+CSS_CLASSES = {c[2] for c in STATE_CONFIG.values()} | {c[2] for c in OUTCOME_CONFIG.values()}
+HIDE_MS = 3000
+MAX_CHARS = 40
 
 CSS = b"""
 window {
@@ -70,10 +85,59 @@ window {
 }
 
 .error {
-    background: rgba(127, 29, 29, 0.92);
+    background: rgba(185, 28, 28, 0.92);
     color: white;
 }
+
+.loading {
+    background: rgba(75, 85, 99, 0.92);
+    color: white;
+}
+
+.ok {
+    background: rgba(22, 163, 74, 0.92);
+    color: white;
+}
+
+.empty {
+    background: rgba(245, 158, 11, 0.92);
+    color: black;
+}
 """
+
+
+def ellipsize(text, limit, keep_end):
+    """Collapse whitespace and cut to `limit` chars (monospace, so a fixed width)."""
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    if keep_end:
+        return "\u2026" + text[-(limit - 1):]
+    return text[:limit - 1] + "\u2026"
+
+
+def pill_view(data):
+    """Status dict -> (icon, text, css_class, hide_ms or None)."""
+    def field(key):
+        value = data.get(key)
+        return value if isinstance(value, str) and value.strip() else ""
+
+    state = data.get("state")
+    known = state in STATE_CONFIG
+    icon, label, css = STATE_CONFIG[state if known else "idle"]
+    hide_ms = None if known and state not in AUTO_HIDE_STATES else HIDE_MS
+    if state in AUTO_HIDE_STATES and data.get("outcome") in OUTCOME_CONFIG:
+        icon, label, css, hide_ms = OUTCOME_CONFIG[data["outcome"]]
+
+    if field("warning") or field("message"):
+        text = ellipsize(field("warning") or field("message"), MAX_CHARS, keep_end=False)
+    elif field("live_text"):
+        text = ellipsize(field("live_text"), MAX_CHARS, keep_end=True)
+    elif state == "recording" and field("input"):
+        text = ellipsize(f"Listening on {field('input')}", MAX_CHARS, keep_end=False)
+    else:
+        text = label
+    return icon, text, css, hide_ms
 
 
 class StatusOverlay(Gtk.Window):
@@ -190,34 +254,38 @@ class StatusOverlay(Gtk.Window):
         try:
             with open(STATUS_FILE, "r") as f:
                 data = json.load(f)
-            state = data.get("state", "idle")
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
-            state = None
+            if not isinstance(data, dict):
+                raise ValueError
+        except (FileNotFoundError, ValueError, OSError):
+            data = None
 
-        if state is None:
+        if data is None:
             # No daemon running — hide
             if self.get_visible():
                 self.hide()
             self.current_state = None
             return True
 
-        if state != self.current_state:
-            self.current_state = state
-            self._update_display(state)
-
+        view = pill_view(data)
+        last_view, last_ts = self.current_state or (None, None)
+        # A new timestamp re-shows an identical result; busy states ignore it so level ticks don't re-render.
+        ts = data.get("timestamp")
+        if view != last_view or (view[3] is not None and ts != last_ts):
+            self._update_display(view)
+        self.current_state = (view, ts)
         return True
 
-    def _update_display(self, state):
-        icon, label_text, css_class = STATE_CONFIG.get(state, STATE_CONFIG["idle"])
+    def _update_display(self, view):
+        icon, text, css_class, hide_ms = view
 
-        # Update CSS class
         ctx = self.box.get_style_context()
-        for cls in ("recording", "processing", "transcribing", "idle", "error"):
+        for cls in CSS_CLASSES:
             ctx.remove_class(cls)
         ctx.add_class(css_class)
 
         self.icon_label.set_text(icon)
-        self.label.set_markup(f"<b>{label_text}</b>")
+        # set_text: dictated text may contain & or <, which would make markup fail and blank the label.
+        self.label.set_text(text)
 
         # Cancel any pending hide
         if self.hide_timeout_id:
@@ -229,13 +297,12 @@ class StatusOverlay(Gtk.Window):
 
         self._position_window()
 
-        # Auto-hide after 3s when idle (or after an error)
-        if state in AUTO_HIDE_STATES:
-            self.hide_timeout_id = GLib.timeout_add(3000, self._auto_hide)
+        if hide_ms is not None:
+            self.hide_timeout_id = GLib.timeout_add(hide_ms, self._auto_hide)
 
     def _auto_hide(self):
         self.hide_timeout_id = None
-        if self.current_state in AUTO_HIDE_STATES:
+        if self.current_state and self.current_state[0][3] is not None:
             self.hide()
         return False
 

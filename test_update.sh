@@ -60,8 +60,26 @@ check "rolled back" '[ "$(head_of install)" = "$good" ] && grep -q "rolling back
 check "no restart for a broken update" '[ "$(hups)" = 2 ]'
 check "tree clean after rollback" '[ -z "$(git -C "$T/install" status --porcelain --untracked-files=no)" ]'
 
-echo "diverged"
+echo "broken pill"
+# The pill is a separate process: a broken one would crash 3 times and never respawn.
+case "$OSTYPE" in darwin*) pill=whisper-status-macos.py; other=whisper-status.py ;; *) pill=whisper-status.py; other=whisper-status-macos.py ;; esac
 push "x = 4" "fixed"
+run
+good=$(head_of install)
+push_pill() { (cd "$T/dev" && echo "$2" > "$1" && git add "$1" && git -c user.name=t -c user.email=t@t commit -qm "$3" && git push -q origin main); }
+push_pill "$pill" "import no_such_pill_module" "pill import breaks"
+run
+check "pill that fails to import rolled back" '[ "$(head_of install)" = "$good" ] && grep -q "$pill) failed to import" "$T/log"'
+push_pill "$pill" "x = 1" "pill fixed"
+push_pill "$other" "def broken(:" "other pill syntax error"
+run
+check "other platform's pill with a syntax error rolled back" '[ "$(head_of install)" = "$good" ] && grep -q "$other) has a syntax error" "$T/log"'
+push_pill "$other" "x = 1" "other pill fixed"
+run
+check "valid pills update" '[ "$(head_of install)" = "$(head_of dev)" ]'
+
+echo "diverged"
+push "x = 5" "fixed again"
 (cd "$T/install" && echo "y = 1" > local.py && git add local.py && git -c user.name=t -c user.email=t@t commit -qm local)
 local_head=$(head_of install)
 run

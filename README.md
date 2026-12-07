@@ -147,6 +147,9 @@ Copy `.env.example` to `.env` and edit as needed:
 | `TRAILING_SPEECH_DELAY` | `0.5` | Seconds to keep recording after the stop press (apple-streaming caps it at 0.3) |
 | `VOCABULARY_HINTS` | `Claude,Anthropic` | Comma-separated words to bias recognition toward (apple-streaming and whisper; Parakeet has no hint support, use `replacements.json`) |
 | `VOCABULARY_FILE` | `vocabulary.txt` | Extra hints, one per line (`#` comments), merged with `VOCABULARY_HINTS`. Git-ignored |
+| `NOTIFICATIONS` | `auto` | Desktop banners: `all`, `errors`, `none`, or `auto` (errors only while the status pill is running, everything when it isn't). `ENABLE_NOTIFICATIONS=false` also means none |
+| `SOUND_ERROR` | Basso (macOS) | Sound for failures and empty recordings, alongside `SOUND_START` / `SOUND_PASTE` |
+| `PILL_HIDE_FROM_SHARING` | `true` | macOS: keep the status pill out of screen shares and screenshots |
 | `AUTO_UPDATE` | `true` | Fast-forward the checkout to its upstream branch while the daemon runs, then restart on the new version once idle. Skipped if the checkout has local changes or unpushed commits; an update that fails to import is rolled back. Run by hand: `scripts/update.sh` |
 | `AUTO_UPDATE_INTERVAL` | `86400` | Seconds between update checks (daily; minimum 60) |
 
@@ -162,6 +165,27 @@ Hotkey press
 ```
 
 The daemon (`transcribe-daemon.py`) loads the model once and stays resident (configurable via `IDLE_TIMEOUT`). First launch plays a wind chime while the model loads, then auto-starts recording.
+
+## Status pill
+
+The pill shows the state of each dictation and always ends with a result. On macOS a four-bar meter shows the live input level and "Listening on <mic>" names the device.
+
+| Pill says | Meaning |
+|-----------|---------|
+| Starting / Loading Parakeet | The daemon is starting; recording begins by itself |
+| No audio from <mic> | The mic delivered no audio at all after 1.5 s (unplugged, or another app holds it) |
+| <mic> is silent, muted? | Audio arrives but it is digital silence: check the mic's mute switch and the macOS input |
+| Mic changed, stop and retry | The input device changed mid-recording (headset, call ended); the recording is likely dead |
+| Hearing you, no words yet | Sound for 4 s but the recognizer hasn't produced text yet |
+| Processing | You pressed stop; transcribing and pasting |
+| Pasted / Pasted and sent / Copied, press Cmd+V | Success (green, hides after about a second) |
+| Heard sound, no words (peak -22 dB) | The mic works but the recognizer returned nothing |
+| No signal from <mic> | Nothing usable was recorded |
+| Paste failed. The text is on the clipboard | Press Cmd+V (Ctrl+V on Linux); Enter is never sent after a failed paste |
+
+Taps shorter than half a second produce no message, sound or banner. Failures and empty recordings of real length append a system snapshot to `~/Library/Logs/whisper-hotkey/diag.log` (Linux: the runtime dir) with the input devices, permissions and apps holding the mic.
+
+Edits to `replacements.json` and `vocabulary.txt` apply to the next dictation without a restart.
 
 ## Troubleshooting
 
