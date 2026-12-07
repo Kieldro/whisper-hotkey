@@ -153,6 +153,84 @@ def _default_input_name() -> str:
         return "unknown input"
 
 
+DIAG_FILE = (os.path.expanduser("~/Library/Logs/whisper-hotkey/diag.log") if IS_MACOS
+             else os.path.join(RUNTIME_DIR, "whisper-hotkey-diag.log"))
+
+
+def _input_devices() -> list:
+    try:
+        from AVFoundation import AVCaptureDevice, AVMediaTypeAudio
+        return [str(d.localizedName()) for d in AVCaptureDevice.devicesWithMediaType_(AVMediaTypeAudio)]
+    except Exception as exc:
+        return [f"unavailable: {exc!r}"]
+
+
+def _auth_states() -> str:
+    """Mic and Speech Recognition grants as the daemon's own process sees them."""
+    out = []
+    try:
+        from AVFoundation import AVCaptureDevice, AVMediaTypeAudio
+        out.append(f"mic={AVCaptureDevice.authorizationStatusForMediaType_(AVMediaTypeAudio)}")
+    except Exception as exc:
+        out.append(f"mic=? ({exc!r})")
+    try:
+        from Speech import SFSpeechRecognizer
+        out.append(f"speech={SFSpeechRecognizer.authorizationStatus()}")
+    except Exception as exc:
+        out.append(f"speech=? ({exc!r})")
+    return " ".join(out) + "  (3=authorized)"
+
+
+def _run_text(cmd: list, timeout: float = 5) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout.strip()
+    except Exception as exc:
+        return f"{cmd[0]} failed: {exc!r}"
+
+
+def write_diag(reason: str, summary: str) -> None:
+    """Append a system snapshot for a failed recording to DIAG_FILE.
+
+    Failures are intermittent and the evidence (who holds the mic, which
+    inputs exist) is gone minutes later, so capture it at failure time. Runs
+    on a thread because pmset/ps take a moment and the main loop must keep
+    pumping SFSpeech callbacks.
+    """
+    log_tail = ""
+    try:
+        with open(LOG_FILE, "rb") as f:
+            f.seek(max(0, os.path.getsize(LOG_FILE) - 6000))
+            log_tail = f.read().decode("utf-8", "replace")
+    except OSError:
+        pass
+    devices, auth = _input_devices(), _auth_states()
+
+    def work():
+        try:
+            os.makedirs(os.path.dirname(DIAG_FILE), exist_ok=True)
+            apps = _run_text(["pgrep", "-lfi", "zoom.us|Microsoft Teams|Google Chrome$|FaceTime|Slack|Webex|OBS"])
+            body = [
+                f"===== {time.strftime('%Y-%m-%d %H:%M:%S')} {reason} =====",
+                summary,
+                f"input devices: {devices}",
+                f"default input: {_default_input_name()}",
+                f"auth: {auth}",
+                f"mic-capable apps running:\n{apps}",
+                "power assertions (coreaudiod 'audio-in' = something is recording):",
+                _run_text(["pmset", "-g", "assertions"]),
+                "last log lines:",
+                "\n".join(log_tail.splitlines()[-40:]),
+                "",
+            ]
+            with open(DIAG_FILE, "a") as f:
+                f.write("\n".join(body) + "\n")
+            logger.info(f"[diag] snapshot written to {DIAG_FILE}")
+        except Exception as exc:
+            logger.warning(f"[diag] could not write snapshot: {exc!r}")
+
+    threading.Thread(target=work, daemon=True).start()
+
+
 def _pump_run_loop(seconds: float) -> None:
     """Run the main CFRunLoop so SFSpeech callbacks are delivered."""
     try:
@@ -815,6 +893,12 @@ class AudioRecorderDaemon:
         self.live_text: str = ""
         self._mic_buffers = 0
         self._mic_peak = 0.0
+        self._mic_t0 = 0.0                 # monotonic time the engine started
+        self._mic_first_buf: Optional[float] = None   # s from start to first buffer
+        self._mic_sec_peaks: list = []     # peak per second of recording
+        self._first_result: Optional[float] = None    # s to first recognizer callback
+        self._sfs_errors = 0
+        self._engine_events: list = []     # config changes seen while recording
         self.silent_input: Optional[str] = None  # device name when the mic delivered no signal
 
     def start_recording(self) -> bool:
@@ -993,6 +1077,7 @@ class AudioRecorderDaemon:
         recog = SFSpeechRecognizer.alloc().init()
         if recog is None or not recog.isAvailable():
             logger.error("SFSpeechRecognizer unavailable (Dictation enabled in System Settings?)")
+            write_diag("recognizer unavailable", f"recog={recog!r}")
             send_notification("❌ Enable Dictation in System Settings → Keyboard")
             return False
 
@@ -1034,18 +1119,43 @@ class AudioRecorderDaemon:
             # audio but no words" when a recording comes back empty.
             try:
                 self._mic_buffers += 1
+                now = time.monotonic() - self._mic_t0
+                if self._mic_first_buf is None:
+                    self._mic_first_buf = now
                 n = buf.frameLength()
                 if n:
                     peak = max(map(abs, buf.floatChannelData()[0][:n]))
                     if peak > self._mic_peak:
                         self._mic_peak = peak
+                    sec = int(now)
+                    while len(self._mic_sec_peaks) <= sec:
+                        self._mic_sec_peaks.append(0.0)
+                    self._mic_sec_peaks[sec] = max(self._mic_sec_peaks[sec], peak)
             except Exception:
                 pass
 
         inp.installTapOnBus_bufferSize_format_block_(0, 1024, fmt, tap)
+
+        # A device change (headset connect, call ending, USB hiccup) stops the
+        # engine silently; the tap then delivers nothing. Log it when it happens.
+        def on_config_change(note):
+            ev = f"+{time.monotonic() - self._mic_t0:.1f}s engine running={engine.isRunning()} input={_default_input_name()}"
+            self._engine_events.append(ev)
+            logger.warning(f"[engine] configuration change: {ev}")
+
+        try:
+            from Foundation import NSNotificationCenter
+            self._engine_observer = NSNotificationCenter.defaultCenter().addObserverForName_object_queue_usingBlock_(
+                "AVAudioEngineConfigurationChangeNotification", engine, None, on_config_change)
+        except Exception as exc:
+            self._engine_observer = None
+            logger.warning(f"[engine] could not observe config changes: {exc!r}")
+
+        self._mic_t0 = time.monotonic()
         ok, err = engine.startAndReturnError_(None)
         if not ok:
             logger.error(f"AVAudioEngine start failed: {err}")
+            write_diag("engine start failed", f"error: {err}")
             self._sfs_task.cancel()
             self._sfs_task = None
             return False
@@ -1091,7 +1201,10 @@ class AudioRecorderDaemon:
         """
         if self._sfs_stopped:
             return
+        if self._first_result is None and self._mic_t0:
+            self._first_result = time.monotonic() - self._mic_t0
         if err is not None:
+            self._sfs_errors += 1
             msg = str(err)
             # 1110 = "No speech detected" — expected when there's a long
             # silence. Log at info so it's findable but not alarming.
@@ -1219,8 +1332,15 @@ class AudioRecorderDaemon:
         # and the tail audio lands in a live request.
         _pump_run_loop(min(TRAILING_SPEECH_DELAY, 0.3))
 
+        engine_running = None
         if self._av_engine is not None:
             try:
+                engine_running = bool(self._av_engine.isRunning())
+                obs = getattr(self, "_engine_observer", None)
+                if obs is not None:
+                    from Foundation import NSNotificationCenter
+                    NSNotificationCenter.defaultCenter().removeObserver_(obs)
+                    self._engine_observer = None
                 self._av_engine.stop()
                 self._av_engine.inputNode().removeTapOnBus_(0)
             except Exception as exc:
@@ -1255,12 +1375,24 @@ class AudioRecorderDaemon:
 
         peak = self._mic_peak
         dbfs = 20 * math.log10(peak) if peak > 0 else float("-inf")
-        logger.info(f"[sfs] input {self._mic_device}: {self._mic_buffers} buffers, peak {dbfs:.0f} dBFS")
+        secs = " ".join(f"{20 * math.log10(p):.0f}" if p > 0 else "-inf" for p in self._mic_sec_peaks)
+        duration = time.time() - (self.recording_start_time or time.time())
+        fmt_s = lambda v: "never" if v is None else f"{v:.2f}s"
+        summary = (f"input={self._mic_device!r} dur={duration:.1f}s buffers={self._mic_buffers} "
+                   f"peak={dbfs:.0f}dBFS first_buffer={fmt_s(self._mic_first_buf)} "
+                   f"first_recognizer_callback={fmt_s(self._first_result)} engine_running_at_stop={engine_running} "
+                   f"recognizer_errors={self._sfs_errors} segments={len(self._sfs_segments)} "
+                   f"chars={len(text)} config_changes={self._engine_events or 0}")
+        logger.info(f"[sfs] summary: {summary}")
+        logger.info(f"[sfs] peak dBFS per second: {secs or '(no audio)'}")
         self.silent_input = None
         if not text and peak < MIC_SILENCE_PEAK:
             self.silent_input = self._mic_device
             logger.warning(f"[sfs] no signal from input {self._mic_device!r}; "
                            "mic muted, unplugged, or held by another app?")
+        if not text:
+            write_diag("empty recording" + (" (no mic signal)" if self.silent_input else " (mic had signal)"),
+                       summary + f"\npeak dBFS per second: {secs or '(no audio)'}")
 
         # Cleanup
         if self._sfs_task is not None:
@@ -1768,6 +1900,11 @@ def main():
     """Run daemon in toggle mode (for hotkey integration)."""
     logger.info("=== Daemon started ===")
     logger.info(f"PID: {os.getpid()}")
+    os_ver = f"macOS {platform.mac_ver()[0]}" if IS_MACOS else platform.platform()
+    logger.info(f"Build: {_run_text(['git', '-C', os.path.dirname(os.path.abspath(__file__)), 'log', '-1', '--format=%h %s'])}"
+                f" | python {platform.python_version()} | {os_ver}")
+    if IS_MACOS:
+        logger.info(f"Audio: default input {_default_input_name()!r}, inputs {_input_devices()}, {_auth_states()}")
     logger.info(f"Config: ENGINE={ENGINE}, ENABLE_POLISHING={ENABLE_POLISHING}, AUTO_PASTE={AUTO_PASTE}, MODEL={WHISPER_MODEL}")
 
     validate_config()
