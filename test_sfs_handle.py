@@ -131,8 +131,41 @@ def test_unrelated_silent_restart_caught():
     assert "Hello world today is great" in final, final
 
 
+def _stop_with(mod, events, peak):
+    rec = _new_recorder(mod)
+    rec._mic_device = "TONOR TC30"
+    rec._mic_buffers = 300
+    rec._mic_peak = peak
+    feed(rec, events)
+    rec._sfs_task_done = True  # skip the endAudio wait
+    return rec, rec._stop_recording_apple_streaming()
+
+
+def test_dead_mic_flagged():
+    """No words and no signal: blame the input, not the recognizer."""
+    mod = _load_daemon_module()
+    rec, text = _stop_with(mod, [], 0.0)
+    assert not text and rec.silent_input == "TONOR TC30", (text, rec.silent_input)
+
+
+def test_quiet_room_not_flagged():
+    """Room noise but no words is a recognizer 'no speech', not a dead mic."""
+    mod = _load_daemon_module()
+    rec, text = _stop_with(mod, [], 0.003)
+    assert not text and rec.silent_input is None, (text, rec.silent_input)
+
+
+def test_words_never_flagged():
+    mod = _load_daemon_module()
+    rec, text = _stop_with(mod, [("OK", True)], 0.0)
+    assert text == "OK" and rec.silent_input is None, (text, rec.silent_input)
+
+
 if __name__ == "__main__":
     test_refinement_not_promoted_to_segments()
     test_real_utterance_restart_still_caught()
     test_unrelated_silent_restart_caught()
+    test_dead_mic_flagged()
+    test_quiet_room_not_flagged()
+    test_words_never_flagged()
     print("All tests passed")

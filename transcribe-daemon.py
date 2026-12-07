@@ -5,6 +5,7 @@ More Superwhisper-like UX: hold key to record, release to transcribe.
 """
 
 import os
+import math
 import sys
 import re
 import json
@@ -66,6 +67,9 @@ IDLE_TIMEOUT = _env_number("IDLE_TIMEOUT", 600, int)
 SAMPLE_RATE = 16000
 MAX_RECORDING_SECONDS = _env_number("MAX_RECORDING_SECONDS", 120, int)
 TRAILING_SPEECH_DELAY = _env_number("TRAILING_SPEECH_DELAY", 0.5, float)
+# Below -80 dBFS is a dead input (muted, unplugged, or another app holds it),
+# well under any real mic's noise floor.
+MIC_SILENCE_PEAK = 1e-4
 
 # Feature configs
 ENABLE_VAD = os.getenv("ENABLE_VAD", "true").lower() == "true"
@@ -137,6 +141,16 @@ VALID_ENGINES = {"whisper", "parakeet", "apple-streaming"}
 _SFS_WORD_RE = re.compile(r"[a-zA-Z0-9]+")
 def _sfs_norm_words(s: str) -> list:
     return _SFS_WORD_RE.findall(s.lower())
+
+
+def _default_input_name() -> str:
+    """Name of the system default input, which AVAudioEngine records from."""
+    try:
+        from AVFoundation import AVCaptureDevice, AVMediaTypeAudio
+        dev = AVCaptureDevice.defaultDeviceWithMediaType_(AVMediaTypeAudio)
+        return str(dev.localizedName()) if dev else "no input device"
+    except Exception:
+        return "unknown input"
 
 
 def _pump_run_loop(seconds: float) -> None:
@@ -789,6 +803,7 @@ class AudioRecorderDaemon:
         self._sfs_task = None
         self._sfs_recognizer = None
         self._sfs_handler = None
+        self._mic_device = "unknown input"
         self._reset_sfs_state()
 
     def _reset_sfs_state(self) -> None:
@@ -798,6 +813,9 @@ class AudioRecorderDaemon:
         self._sfs_segments: list = []      # finalized per-segment texts
         self._sfs_current_partial: str = ""
         self.live_text: str = ""
+        self._mic_buffers = 0
+        self._mic_peak = 0.0
+        self.silent_input: Optional[str] = None  # device name when the mic delivered no signal
 
     def start_recording(self) -> bool:
         """Start recording. Returns True on success."""
@@ -1004,6 +1022,7 @@ class AudioRecorderDaemon:
         engine = AVAudioEngine.alloc().init()
         inp = engine.inputNode()
         fmt = inp.outputFormatForBus_(0)
+        self._mic_device = _default_input_name()
 
         # Tap routes audio to whichever request is current at fire time,
         # so it keeps working after we swap requests on segment boundaries.
@@ -1011,6 +1030,17 @@ class AudioRecorderDaemon:
             r = self._sfs_request
             if r is not None and not self._sfs_stopped:
                 r.appendAudioPCMBuffer_(buf)
+            # Peak level tells "mic delivered silence" apart from "Apple heard
+            # audio but no words" when a recording comes back empty.
+            try:
+                self._mic_buffers += 1
+                n = buf.frameLength()
+                if n:
+                    peak = max(map(abs, buf.floatChannelData()[0][:n]))
+                    if peak > self._mic_peak:
+                        self._mic_peak = peak
+            except Exception:
+                pass
 
         inp.installTapOnBus_bufferSize_format_block_(0, 1024, fmt, tap)
         ok, err = engine.startAndReturnError_(None)
@@ -1023,7 +1053,8 @@ class AudioRecorderDaemon:
         self._av_engine = engine
         self.is_recording = True
         self.recording_start_time = time.time()
-        logger.info("Recording started (Apple streaming)")
+        logger.info(f"Recording started (Apple streaming, input: {self._mic_device}, "
+                    f"{fmt.sampleRate():.0f} Hz, {fmt.channelCount()} ch)")
         play_sound(SOUND_START)
         send_notification("🎤 Streaming...")
         update_status("recording", live_text="")
@@ -1221,6 +1252,15 @@ class AudioRecorderDaemon:
         if self._sfs_current_partial and (not pieces or pieces[-1] != self._sfs_current_partial):
             pieces.append(self._sfs_current_partial)
         text = " ".join(pieces).strip()
+
+        peak = self._mic_peak
+        dbfs = 20 * math.log10(peak) if peak > 0 else float("-inf")
+        logger.info(f"[sfs] input {self._mic_device}: {self._mic_buffers} buffers, peak {dbfs:.0f} dBFS")
+        self.silent_input = None
+        if not text and peak < MIC_SILENCE_PEAK:
+            self.silent_input = self._mic_device
+            logger.warning(f"[sfs] no signal from input {self._mic_device!r}; "
+                           "mic muted, unplugged, or held by another app?")
 
         # Cleanup
         if self._sfs_task is not None:
@@ -1582,6 +1622,12 @@ class TranscriptionDaemon:
             # earlier early-return on falsy result was the reason the
             # pill would get stuck on "Recording" when Apple heard
             # nothing.
+            if self.recorder.silent_input is not None:
+                msg = f"No audio from {self.recorder.silent_input}"
+                send_notification(msg)
+                update_status("error", live_text=msg)
+                logger.info("Processing complete (streaming)")
+                return
             try:
                 self.pipeline.post_transcribe(result or "")
             except Exception as exc:
