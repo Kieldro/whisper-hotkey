@@ -325,5 +325,20 @@ class LaunchSmoke(unittest.TestCase):
         self.fail("pill outlived its parent")
 
 
+class PlacementTests(unittest.TestCase):
+    def test_bottom_is_the_default_and_sits_above_the_dock(self):
+        self.assertEqual(pill.pill_position({}), "bottom")
+        x, y = pill.pill_origin(100, 70, 1400, 800, 300, "bottom")
+        self.assertEqual((x, y), (650.0, 70 + pill.BOTTOM_MARGIN))
+
+    def test_top_keeps_the_old_placement(self):
+        self.assertEqual(pill.pill_position({"PILL_POSITION": "TOP"}), "top")
+        _, y = pill.pill_origin(0, 70, 1400, 800, 300, "top")
+        self.assertEqual(y, 70 + 800 - pill.HEIGHT - pill.TOP_MARGIN)
+
+    def test_unknown_value_falls_back_to_bottom(self):
+        self.assertEqual(pill.pill_position({"PILL_POSITION": "left"}), "bottom")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

@@ -84,6 +84,7 @@ SIDE_PAD = 20.0
 SLOT_TO_LABEL_GAP = 12.0
 FONT_POINT_SIZE = 18.0
 TOP_MARGIN = 40.0                  # below the visible frame top (menu bar excluded)
+BOTTOM_MARGIN = 90.0               # above the Dock, near where the text cursor usually is
 MAX_LABEL_WIDTH = 700.0
 LABEL_X = SIDE_PAD + SLOT_W + SLOT_TO_LABEL_GAP
 
@@ -205,6 +206,18 @@ def read_status(path=STATUS_FILE):
     except (ValueError, OSError):
         return ...
     return data if isinstance(data, dict) else ...
+
+
+def pill_position(env=os.environ):
+    """PILL_POSITION=bottom (default, close to the text you dictate into) or top."""
+    return "top" if env.get("PILL_POSITION", "bottom").strip().lower() == "top" else "bottom"
+
+
+def pill_origin(vf_x, vf_y, vf_w, vf_h, win_w, position):
+    """Bottom-left corner of the pill, centred horizontally in the visible frame."""
+    x = vf_x + (vf_w - win_w) / 2
+    y = vf_y + BOTTOM_MARGIN if position == "bottom" else vf_y + vf_h - HEIGHT - TOP_MARGIN
+    return x, y
 
 
 def hide_from_sharing(env=os.environ):
@@ -393,7 +406,7 @@ class StatusOverlay(NSObject):
 
     @objc.python_method
     def _reposition(self):
-        """Top center of the screen under the pointer (mainScreen is unreliable
+        """Centred on the screen under the pointer (mainScreen is unreliable
         in an accessory process with several displays)."""
         mouse = NSEvent.mouseLocation()
         target = None
@@ -409,8 +422,7 @@ class StatusOverlay(NSObject):
             return
         vf = target.visibleFrame()
         win_w = self.window.frame().size.width
-        x = vf.origin.x + (vf.size.width - win_w) / 2
-        y = vf.origin.y + vf.size.height - HEIGHT - TOP_MARGIN
+        x, y = pill_origin(vf.origin.x, vf.origin.y, vf.size.width, vf.size.height, win_w, pill_position())
         self.window.setFrameOrigin_(NSMakePoint(x, y))
 
 
