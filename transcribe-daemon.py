@@ -186,6 +186,20 @@ def _default_input_name() -> str:
         return "unknown input"
 
 
+def _mic_live(samples, rate: float) -> bool:
+    """True when the last 50 ms carry real input. A cold mic's warm-up decays to
+    digital silence (< -100 dBFS), which no live mic's noise floor reaches."""
+    w = max(1, int(rate / 100))
+    tail = samples[-5 * w:]
+    if len(tail) < w:
+        return False
+    for i in range(0, len(tail) - w + 1, w):
+        seg = tail[i:i + w]
+        if sum(v * v for v in seg) / len(seg) < 1e-10:
+            return False
+    return True
+
+
 def _default_input_transport() -> bytes:
     """CoreAudio transport FourCC of the default input (b"bltn", b"usb ", b"blue"...)."""
     try:
@@ -1619,6 +1633,7 @@ class AudioRecorderDaemon:
         self._engine_stale = False         # config change seen; rebuild before reuse
         self._last_tap = 0.0
         self._warm_until = 0.0
+        self._chime_pending = False        # cold start: chime once the mic delivers sound
         self._level_enabled = False
         self._level_peak = 0.0             # peak since the last publish
         self._next_publish = 0.0
@@ -1912,6 +1927,7 @@ class AudioRecorderDaemon:
         self._mic_t0 = time.monotonic()
         engine = self._reuse_warm_engine()
         warm = engine is not None
+        self._chime_pending = not warm
         if engine is None:
             engine = self._open_engine()
             if engine is None:
@@ -1924,7 +1940,10 @@ class AudioRecorderDaemon:
         logger.info(f"Recording started (Apple streaming, input: {self._mic_device}, "
                     f"{fmt.sampleRate():.0f} Hz, {fmt.channelCount()} ch, "
                     + (f"warm mic, {self._preroll_used:.2f}s pre-roll)" if warm else "cold mic)"))
-        play_sound(SOUND_START)
+        # The chime means "speak now": a cold mic is still silent for ~170 ms, so
+        # the tap plays it once real input arrives.
+        if warm:
+            play_sound(SOUND_START)
         send_notification("🎤 Streaming...")
         self._level_enabled = True
         self._publish()
@@ -2063,7 +2082,12 @@ class AudioRecorderDaemon:
                     self._capture_lag = host_s - self._start_requested
             n = buf.frameLength()
             if n:
-                peak = max(map(abs, buf.floatChannelData()[0][:n]))
+                samples = buf.floatChannelData()[0][:n]
+                if self._chime_pending and _mic_live(samples, self._tap_rate):
+                    self._chime_pending = False
+                    play_sound(SOUND_START)
+                    logger.info(f"[engine] mic live {now:.2f}s after start; start chime")
+                peak = max(map(abs, samples))
                 if peak > self._mic_peak:
                     self._mic_peak = peak
                 if peak > self._level_peak:

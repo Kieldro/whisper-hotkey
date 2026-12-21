@@ -87,6 +87,42 @@ def test_preroll_disabled():
     assert rec._sfs_request.got == [] and rec._preroll_used == 0.0
 
 
+def test_mic_live_detection():
+    """The cold mic's warm-up decays to digital silence; a real mic never goes below ~-90 dBFS."""
+    mod = _load_daemon_module()
+    rate = 48000.0
+    noise = [3e-3 * (1 if i % 2 else -1) for i in range(4800)]          # ~-50 dBFS room noise
+    decay = [0.1 * 0.995 ** i * (1 if i % 2 else -1) for i in range(4800)]  # warm-up tail
+    assert mod._mic_live(noise, rate)
+    assert not mod._mic_live(decay, rate)
+    assert not mod._mic_live([0.0] * 4800, rate)
+    assert not mod._mic_live(noise[:2400] + [0.0] * 2400, rate)
+
+
+class LiveBuf(FakeBuf):
+    def __init__(self, tag, live, frames=480):
+        super().__init__(tag, frames)
+        self.live = live
+
+    def floatChannelData(self):
+        return [[(3e-3 if self.live else 0.0) * (1 if i % 2 else -1) for i in range(self.n)]]
+
+
+def test_cold_start_chimes_only_when_mic_delivers_sound():
+    mod = _load_daemon_module()
+    played = []
+    mod.play_sound = lambda f: played.append(f)
+    rec = _recorder(mod)
+    rec._tap_rate = 48000.0
+    rec._chime_pending = True
+    rec._begin_capture()
+    rec._on_tap(LiveBuf("warmup", live=False), None)
+    assert played == [], "chimed while the mic was still silent"
+    rec._on_tap(LiveBuf("speech", live=True), None)
+    rec._on_tap(LiveBuf("more", live=True), None)
+    assert played == [mod.SOUND_START], played
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
