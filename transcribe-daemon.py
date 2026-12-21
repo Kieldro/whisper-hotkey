@@ -2312,8 +2312,10 @@ class AudioRecorderDaemon:
         if self._sfs_current_partial and (not pieces or pieces[-1] != self._sfs_current_partial):
             pieces.append(self._sfs_current_partial)
         text = " ".join(pieces).strip()
-        if _sfs_norm_words(shown_at_stop) != _sfs_norm_words(text):
-            logger.warning(f"[sfs] transcript differs from the live text shown at the stop press: "
+        # Only the head matters here: the final routinely completes the last word.
+        shown_w, text_w = _sfs_norm_words(shown_at_stop), _sfs_norm_words(text)
+        if shown_w[:2] and shown_w[:2] != text_w[:2]:
+            logger.warning(f"[sfs] transcript starts differently from the live text shown at the stop press: "
                            f"shown={shown_at_stop!r} transcript={text!r}")
 
         peak = self._mic_peak
