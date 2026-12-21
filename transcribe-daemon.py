@@ -176,6 +176,17 @@ def _sfs_norm_words(s: str) -> list:
     return _SFS_WORD_RE.findall(s.lower())
 
 
+def _sfs_head_differs(shown: str, text: str) -> bool:
+    """True when the transcript's first two words don't match the live text's.
+    The last shown word may still be growing, so it only has to be a prefix."""
+    head, words = _sfs_norm_words(shown)[:2], _sfs_norm_words(text)
+    if not head:
+        return False
+    if words[:len(head) - 1] != head[:-1] or len(words) < len(head):
+        return True
+    return not words[len(head) - 1].startswith(head[-1])
+
+
 def _default_input_name() -> str:
     """Name of the system default input, which AVAudioEngine records from."""
     try:
@@ -2313,8 +2324,7 @@ class AudioRecorderDaemon:
             pieces.append(self._sfs_current_partial)
         text = " ".join(pieces).strip()
         # Only the head matters here: the final routinely completes the last word.
-        shown_w, text_w = _sfs_norm_words(shown_at_stop), _sfs_norm_words(text)
-        if shown_w[:2] and shown_w[:2] != text_w[:2]:
+        if _sfs_head_differs(shown_at_stop, text):
             logger.warning(f"[sfs] transcript starts differently from the live text shown at the stop press: "
                            f"shown={shown_at_stop!r} transcript={text!r}")
 

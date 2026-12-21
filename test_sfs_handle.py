@@ -178,7 +178,18 @@ def test_words_never_flagged():
     assert text == "OK" and rec.silent_input is None, (text, rec.silent_input)
 
 
+def test_head_differs():
+    mod = _load_daemon_module()
+    same = [("What", "What is going on?"), ("Fix", "Fix the numb"), ("de", "deflect it"),
+            ("What is that key", "What is the key for?"), ("", "Anything"), ("OK go", "Okay go")]
+    for shown, text in same[:-1]:
+        assert not mod._sfs_head_differs(shown, text), (shown, text)
+    for shown, text in [("Now do it", "Do it"), ("Now", "Do it"), ("Now do", ""), same[-1]]:
+        assert mod._sfs_head_differs(shown, text), (shown, text)
+
+
 if __name__ == "__main__":
+    test_head_differs()
     test_refinement_not_promoted_to_segments()
     test_real_utterance_restart_still_caught()
     test_unrelated_silent_restart_caught()
