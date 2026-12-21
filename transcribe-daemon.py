@@ -2157,6 +2157,8 @@ class AudioRecorderDaemon:
         # by word-set overlap — refinements share most words, true
         # restarts share few. Without this guard each refinement gets
         # promoted and the final transcript repeats the same idea N times.
+        if prev and _sfs_norm_words(prev)[:1] != _sfs_norm_words(text)[:1]:
+            logger.info(f"[sfs] {'final' if is_final else 'partial'} changed the first word: {prev!r} → {text!r}")
         if prev and not is_final:
             shrank_a_lot = len(text) < max(3, len(prev) // 2)
             head_changed = len(prev) > 15 and text[:10].lower() != prev[:10].lower()
@@ -2197,6 +2199,8 @@ class AudioRecorderDaemon:
             # hearing speech. Promote `prev` (if any) instead of
             # overwriting with "" and losing what the user said.
             content = text if text else prev
+            if prev and text and _sfs_norm_words(prev) != _sfs_norm_words(text):
+                logger.info(f"[sfs] final rewrote the live partial: {prev!r} → {text!r}")
             if content:
                 logger.info(f"[sfs] segment final ({len(content)} chars): {content!r}")
                 self._sfs_segments.append(content)
@@ -2262,6 +2266,7 @@ class AudioRecorderDaemon:
         """
         logger.info("Stopping recording (Apple streaming)...")
         self.is_recording = False
+        shown_at_stop = self.live_text
 
         # Give the user a brief tail so the last word reaches the tap. Pump
         # rather than sleep so a silence-final in this window still chains
@@ -2307,6 +2312,9 @@ class AudioRecorderDaemon:
         if self._sfs_current_partial and (not pieces or pieces[-1] != self._sfs_current_partial):
             pieces.append(self._sfs_current_partial)
         text = " ".join(pieces).strip()
+        if _sfs_norm_words(shown_at_stop) != _sfs_norm_words(text):
+            logger.warning(f"[sfs] transcript differs from the live text shown at the stop press: "
+                           f"shown={shown_at_stop!r} transcript={text!r}")
 
         peak = self._mic_peak
         dbfs = 20 * math.log10(peak) if peak > 0 else float("-inf")
@@ -2779,6 +2787,7 @@ class TranscriptionPipeline:
             return ""
 
         # Spoken punctuation conversion (before polishing so GPT gets cleaner input)
+        transcript = raw_text
         raw_text = apply_spoken_punctuation(raw_text)
 
         # Polish if enabled
@@ -2808,6 +2817,9 @@ class TranscriptionPipeline:
 
         # Word replacements (after polishing — user's final override)
         final_text = apply_word_replacements(final_text)
+
+        if final_text != transcript:
+            logger.info(f"Post-processing changed the text: {transcript!r} → {final_text!r}")
 
         # Save clipboard before we overwrite it (only when auto-pasting with restore enabled)
         saved_clipboard = save_clipboard() if (AUTO_PASTE and RESTORE_CLIPBOARD) else None
