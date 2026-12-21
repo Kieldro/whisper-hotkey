@@ -74,6 +74,11 @@ IDLE_TIMEOUT = _env_number("IDLE_TIMEOUT", 600, int)
 SAMPLE_RATE = 16000
 MAX_RECORDING_SECONDS = _env_number("MAX_RECORDING_SECONDS", 120, int)
 TRAILING_SPEECH_DELAY = _env_number("TRAILING_SPEECH_DELAY", 0.5, float)
+# apple-streaming: a cold mic needs ~250 ms after the press before it delivers
+# sound, which cost the first word. After a dictation the mic stays open for
+# MIC_WARM_SECONDS, keeping the last PREROLL_SECONDS in memory for the next press.
+PREROLL_SECONDS = _env_number("PREROLL_SECONDS", 0.5, float)
+MIC_WARM_SECONDS = _env_number("MIC_WARM_SECONDS", 900, int)
 # Below -80 dBFS is a dead input (muted, unplugged, or another app holds it),
 # well under any real mic's noise floor.
 MIC_SILENCE_PEAK = 1e-4
@@ -179,6 +184,16 @@ def _default_input_name() -> str:
         return str(dev.localizedName()) if dev else "no input device"
     except Exception:
         return "unknown input"
+
+
+def _default_input_transport() -> bytes:
+    """CoreAudio transport FourCC of the default input (b"bltn", b"usb ", b"blue"...)."""
+    try:
+        from AVFoundation import AVCaptureDevice, AVMediaTypeAudio
+        dev = AVCaptureDevice.defaultDeviceWithMediaType_(AVMediaTypeAudio)
+        return int(dev.transportType()).to_bytes(4, "big") if dev else b""
+    except Exception:
+        return b""
 
 
 DIAG_FILE = (os.path.expanduser("~/Library/Logs/whisper-hotkey/diag.log") if IS_MACOS
@@ -1592,6 +1607,18 @@ class AudioRecorderDaemon:
         self._mic_device = "unknown input"
         self._stopping = False             # stop pressed; pill shows Processing
         self._start_error: Optional[str] = None
+        self._start_requested = 0.0
+        # Warm mic: the engine outlives a dictation; the tap fills the pre-roll ring
+        # while not capturing. _tap_lock orders ring flush against live buffers.
+        self._tap_lock = threading.Lock()
+        self._capturing = False
+        self._preroll = collections.deque()   # (buffer, capture host seconds, frames)
+        self._preroll_frames = 0
+        self._tap_rate = 48000.0
+        self._engine_device = None
+        self._engine_stale = False         # config change seen; rebuild before reuse
+        self._last_tap = 0.0
+        self._warm_until = 0.0
         self._level_enabled = False
         self._level_peak = 0.0             # peak since the last publish
         self._next_publish = 0.0
@@ -1609,6 +1636,8 @@ class AudioRecorderDaemon:
         self._mic_peak = 0.0
         self._mic_t0 = 0.0                 # monotonic time the engine started
         self._mic_first_buf: Optional[float] = None   # s from start to first buffer
+        self._capture_lag: Optional[float] = None     # s from start request to the first captured sample
+        self._preroll_used = 0.0           # s of pre-press audio handed to the recognizer
         self._mic_sec_peaks: list = []     # peak per second of recording
         self._first_result: Optional[float] = None    # s to first recognizer callback
         self._sfs_errors = 0
@@ -1624,6 +1653,7 @@ class AudioRecorderDaemon:
         self._stopping = False
         self._level_enabled = False
         self._start_error = None
+        self._start_requested = time.monotonic()  # same clock as AVAudioTime host seconds
         refresh_vocabulary()
         if IS_MACOS:
             self._mic_device = _default_input_name()
@@ -1669,7 +1699,12 @@ class AudioRecorderDaemon:
         return None
 
     def tick(self) -> None:
-        """Called by the main loop; keeps the level meter and warnings live."""
+        """Called by the main loop; keeps the level meter and warnings live,
+        and closes the warm mic once its window is over."""
+        if self._av_engine is not None and not self.is_recording and (
+                self._engine_stale or time.monotonic() >= self._warm_until):
+            logger.info("[engine] closing warm mic" + (" (input changed)" if self._engine_stale else ""))
+            self._close_engine()
         if self._level_enabled and self.is_recording and not self._stopping \
                 and time.monotonic() >= self._next_publish:
             self._publish()
@@ -1873,39 +1908,43 @@ class AudioRecorderDaemon:
                 logger.error(f"[sfs] handler crashed: {exc!r}", exc_info=True)
 
         self._sfs_handler = handler
-        self._new_sfs_task()
 
+        self._mic_t0 = time.monotonic()
+        engine = self._reuse_warm_engine()
+        warm = engine is not None
+        if engine is None:
+            engine = self._open_engine()
+            if engine is None:
+                return False
+        self._begin_capture()
+
+        self.is_recording = True
+        self.recording_start_time = time.time()
+        fmt = engine.inputNode().outputFormatForBus_(0)
+        logger.info(f"Recording started (Apple streaming, input: {self._mic_device}, "
+                    f"{fmt.sampleRate():.0f} Hz, {fmt.channelCount()} ch, "
+                    + (f"warm mic, {self._preroll_used:.2f}s pre-roll)" if warm else "cold mic)"))
+        play_sound(SOUND_START)
+        send_notification("🎤 Streaming...")
+        self._level_enabled = True
+        self._publish()
+        return True
+
+    def _open_engine(self):
+        """Start AVAudioEngine with the routing tap. Returns it, or None on failure."""
+        from AVFoundation import AVAudioEngine, AVAudioTime
         engine = AVAudioEngine.alloc().init()
         inp = engine.inputNode()
         fmt = inp.outputFormatForBus_(0)
-        self._mic_device = _default_input_name()
+        self._tap_rate = fmt.sampleRate() or 48000.0
+        self._engine_device = self._mic_device
 
-        # Tap routes audio to whichever request is current at fire time,
-        # so it keeps working after we swap requests on segment boundaries.
         def tap(buf, when):
-            r = self._sfs_request
-            if r is not None and not self._sfs_stopped:
-                r.appendAudioPCMBuffer_(buf)
-            # Peak level tells "mic delivered silence" apart from "Apple heard
-            # audio but no words" when a recording comes back empty.
             try:
-                self._mic_buffers += 1
-                now = time.monotonic() - self._mic_t0
-                if self._mic_first_buf is None:
-                    self._mic_first_buf = now
-                n = buf.frameLength()
-                if n:
-                    peak = max(map(abs, buf.floatChannelData()[0][:n]))
-                    if peak > self._mic_peak:
-                        self._mic_peak = peak
-                    if peak > self._level_peak:
-                        self._level_peak = peak
-                    sec = int(now)
-                    while len(self._mic_sec_peaks) <= sec:
-                        self._mic_sec_peaks.append(0.0)
-                    self._mic_sec_peaks[sec] = max(self._mic_sec_peaks[sec], peak)
+                host_s = AVAudioTime.secondsForHostTime_(when.hostTime()) if when.isHostTimeValid() else None
             except Exception:
-                pass
+                host_s = None
+            self._on_tap(buf, host_s)
 
         inp.installTapOnBus_bufferSize_format_block_(0, 1024, fmt, tap)
 
@@ -1913,8 +1952,10 @@ class AudioRecorderDaemon:
         # engine silently; the tap then delivers nothing. Log it when it happens.
         def on_config_change(note):
             ev = f"+{time.monotonic() - self._mic_t0:.1f}s engine running={engine.isRunning()} input={_default_input_name()}"
-            self._engine_events.append(ev)
-            self._mic_changed = True
+            self._engine_stale = True
+            if self.is_recording:
+                self._engine_events.append(ev)
+                self._mic_changed = True
             logger.warning(f"[engine] configuration change: {ev}")
 
         try:
@@ -1925,30 +1966,114 @@ class AudioRecorderDaemon:
             self._engine_observer = None
             logger.warning(f"[engine] could not observe config changes: {exc!r}")
 
-        self._mic_t0 = time.monotonic()
+        with self._tap_lock:
+            self._capturing = False
+            self._preroll.clear()
+            self._preroll_frames = 0
+        self._engine_stale = False
+        self._av_engine = engine
         ok, err = engine.startAndReturnError_(None)
         if not ok:
             logger.error(f"AVAudioEngine start failed: {err}")
             write_diag("engine start failed", f"error: {err}")
-            # Block the cancelled task's error callback from chaining a new task.
-            self._sfs_stopped = True
-            self._remove_engine_observer()
-            inp.removeTapOnBus_(0)
-            self._sfs_task.cancel()
-            self._sfs_task = None
+            self._close_engine()
             self._start_error = "Microphone failed to start"
-            return False
+            return None
+        self._last_tap = time.monotonic()
+        return engine
 
-        self._av_engine = engine
-        self.is_recording = True
-        self.recording_start_time = time.time()
-        logger.info(f"Recording started (Apple streaming, input: {self._mic_device}, "
-                    f"{fmt.sampleRate():.0f} Hz, {fmt.channelCount()} ch)")
-        play_sound(SOUND_START)
-        send_notification("🎤 Streaming...")
-        self._level_enabled = True
-        self._publish()
-        return True
+    def _reuse_warm_engine(self):
+        """The still-running engine from the last dictation, or None (closing a
+        stale one) when the input changed or buffers stopped flowing (sleep)."""
+        engine = self._av_engine
+        if engine is None:
+            return None
+        why = ("input changed" if self._engine_stale or self._mic_device != self._engine_device
+               else "engine stopped" if not engine.isRunning()
+               else "no audio for 1s" if time.monotonic() - self._last_tap > 1.0 else None)
+        if why is None:
+            return engine
+        logger.info(f"[engine] warm mic unusable ({why}); restarting it")
+        self._close_engine()
+        return None
+
+    def _close_engine(self) -> None:
+        engine, self._av_engine = self._av_engine, None
+        self._remove_engine_observer()
+        if engine is not None:
+            try:
+                engine.stop()
+                engine.inputNode().removeTapOnBus_(0)
+            except Exception as exc:
+                logger.warning(f"AVAudioEngine stop raised: {exc}")
+        with self._tap_lock:
+            self._capturing = False
+            self._preroll.clear()
+            self._preroll_frames = 0
+        self._engine_stale = False
+
+    def _keep_mic_warm(self, engine_running) -> bool:
+        if MIC_WARM_SECONDS <= 0 or not engine_running or self._engine_stale or self._mic_changed:
+            return False
+        # An open mic drops Bluetooth headsets into low-quality call audio.
+        return _default_input_transport() not in (b"blue", b"blea")
+
+    def _begin_capture(self) -> None:
+        """Open a recognition request seeded with the pre-roll, then route live audio to it."""
+        with self._tap_lock:
+            self._new_sfs_task()
+            req = self._sfs_request
+            for buf, _host_s, _n in self._preroll:
+                req.appendAudioPCMBuffer_(buf)
+            if self._preroll and self._preroll[0][1] is not None:
+                self._capture_lag = self._preroll[0][1] - self._start_requested
+            self._preroll_used = self._preroll_frames / self._tap_rate
+            self._preroll.clear()
+            self._preroll_frames = 0
+            self._capturing = True
+
+    def _end_capture(self) -> None:
+        with self._tap_lock:
+            self._capturing = False
+
+    def _on_tap(self, buf, host_s) -> None:
+        """Route one input buffer: into the live request while capturing, else
+        into the pre-roll ring. Runs on the engine's tap thread."""
+        with self._tap_lock:
+            self._last_tap = time.monotonic()
+            if not self._capturing:
+                n = buf.frameLength()
+                self._preroll.append((buf, host_s, n))
+                self._preroll_frames += n
+                keep = PREROLL_SECONDS * self._tap_rate
+                while self._preroll and self._preroll_frames - self._preroll[0][2] >= keep:
+                    self._preroll_frames -= self._preroll.popleft()[2]
+                return
+            r = self._sfs_request
+            if r is not None and not self._sfs_stopped:
+                r.appendAudioPCMBuffer_(buf)
+        # Peak level tells "mic delivered silence" apart from "Apple heard
+        # audio but no words" when a recording comes back empty.
+        try:
+            self._mic_buffers += 1
+            now = time.monotonic() - self._mic_t0
+            if self._mic_first_buf is None:
+                self._mic_first_buf = now
+                if self._capture_lag is None and host_s is not None:
+                    self._capture_lag = host_s - self._start_requested
+            n = buf.frameLength()
+            if n:
+                peak = max(map(abs, buf.floatChannelData()[0][:n]))
+                if peak > self._mic_peak:
+                    self._mic_peak = peak
+                if peak > self._level_peak:
+                    self._level_peak = peak
+                sec = int(now)
+                while len(self._mic_sec_peaks) <= sec:
+                    self._mic_sec_peaks.append(0.0)
+                self._mic_sec_peaks[sec] = max(self._mic_sec_peaks[sec], peak)
+        except Exception:
+            pass
 
     def _sfs_handle(self, result, err) -> None:
         """Process one SFSpeechRecognizer callback (partial or final).
@@ -2123,12 +2248,15 @@ class AudioRecorderDaemon:
         if self._av_engine is not None:
             try:
                 engine_running = bool(self._av_engine.isRunning())
-                self._remove_engine_observer()
-                self._av_engine.stop()
-                self._av_engine.inputNode().removeTapOnBus_(0)
             except Exception as exc:
-                logger.warning(f"AVAudioEngine stop raised: {exc}")
-            self._av_engine = None
+                logger.warning(f"AVAudioEngine isRunning raised: {exc}")
+            if self._keep_mic_warm(engine_running):
+                self._end_capture()
+                self._warm_until = time.monotonic() + MIC_WARM_SECONDS
+            else:
+                self._close_engine()
+        else:
+            self._end_capture()
 
         self._sfs_ending = True
         if self._sfs_request is not None:
@@ -2163,6 +2291,7 @@ class AudioRecorderDaemon:
         fmt_s = lambda v: "never" if v is None else f"{v:.2f}s"
         summary = (f"input={self._mic_device!r} dur={duration:.1f}s buffers={self._mic_buffers} "
                    f"peak={dbfs:.0f}dBFS first_buffer={fmt_s(self._mic_first_buf)} "
+                   f"capture_lag={fmt_s(self._capture_lag)} preroll={self._preroll_used:.2f}s "
                    f"first_recognizer_callback={fmt_s(self._first_result)} engine_running_at_stop={engine_running} "
                    f"recognizer_errors={self._sfs_errors} segments={len(self._sfs_segments)} "
                    f"chars={len(text)} config_changes={self._engine_events or 0}")
@@ -2282,6 +2411,7 @@ class AudioRecorderDaemon:
 
     def cleanup(self) -> None:
         """Cleanup audio resources."""
+        self._close_engine()
         if self._av_recorder is not None:
             try:
                 self._av_recorder.stop()
