@@ -162,6 +162,7 @@ Copy `.env.example` to `.env` and edit as needed:
 | `VOCABULARY_FILE` | `vocabulary.txt` | Extra hints, one per line (`#` comments), merged with `VOCABULARY_HINTS`. Git-ignored |
 | `NOTIFICATIONS` | `auto` | Desktop banners: `all`, `errors`, `none`, or `auto` (errors only while the status pill is running, everything when it isn't). `ENABLE_NOTIFICATIONS=false` also means none |
 | `SOUND_ERROR` | Basso (macOS) | Sound for failures and empty recordings, alongside `SOUND_START` / `SOUND_PASTE` |
+| `SOUND_SENT` | `sounds/sent.wav` | Played instead of `SOUND_PASTE` when shift-to-submit also sent the message |
 | `PILL_POSITION` | `bottom` | macOS: `bottom` (centred above the Dock, near the text you dictate into) or `top` |
 | `PILL_HIDE_FROM_SHARING` | `true` | macOS: keep the status pill out of screen shares and screenshots |
 | `AUTO_UPDATE` | `true` | Fast-forward the checkout to its upstream branch while the daemon runs, then restart on the new version once idle. Skipped if the checkout has local changes or unpushed commits; an update that fails to import is rolled back. Run by hand: `scripts/update.sh` |

@@ -39,7 +39,7 @@ def test_recording_updates_merge_everything_else_replaces():
 
 def test_finish_outcomes():
     mod = fresh()
-    cases = [("done", "idle", mod.SOUND_PASTE), ("sent", "idle", mod.SOUND_PASTE),
+    cases = [("done", "idle", mod.SOUND_PASTE), ("sent", "idle", mod.SOUND_SENT),
              ("copied", "idle", mod.SOUND_PASTE), ("empty", "idle", mod.SOUND_ERROR),
              ("no_signal", "error", mod.SOUND_ERROR), ("error", "error", mod.SOUND_ERROR)]
     for outcome, state, sound in cases:

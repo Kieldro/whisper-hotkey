@@ -143,6 +143,9 @@ else:
     SOUND_PASTE = os.getenv("SOUND_PASTE", "/usr/share/sounds/ubuntu/notifications/Positive.ogg")
     SOUND_ERROR = os.getenv("SOUND_ERROR", "/usr/share/sounds/freedesktop/stereo/dialog-error.oga")
 
+# Replaces SOUND_PASTE when shift-to-submit also pressed Enter.
+SOUND_SENT = os.getenv("SOUND_SENT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "sounds", "sent.wav"))
+
 # Recordings whose transcription failed are kept here instead of deleted.
 FAILED_AUDIO_DIR = os.path.expanduser(os.getenv("FAILED_AUDIO_DIR", "~/.local/share/whisper-hotkey/failed"))
 
@@ -472,7 +475,7 @@ def finish(outcome: str, message: str, quiet: bool = False, notify: Optional[str
     ok = outcome in _SUCCESS_OUTCOMES
     update_status("idle" if outcome in _SUCCESS_OUTCOMES + ("empty",) else "error",
                   outcome=outcome, message=message, **extra)
-    play_sound(SOUND_PASTE if ok else SOUND_ERROR)
+    play_sound(SOUND_SENT if outcome == "sent" else SOUND_PASTE if ok else SOUND_ERROR)
     send_notification(notify if notify is not None else message, error=not ok and outcome != "empty")
 
 
